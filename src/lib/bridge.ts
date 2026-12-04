@@ -532,8 +532,47 @@ export interface ConnectionSnapshot {
 /** 与 Rust `VoiceAudioHealth` 逐字对应。 */
 export type VoiceAudioHealth = "unknown" | "full" | "degraded";
 
-/** 设备模式：BLE 遥控器（默认）或 FoloToy AI Passport（Wi-Fi/UDP）。 */
-export type DeviceMode = "ble" | "passport";
+/** 设备模式：BLE 遥控器（默认）、FoloToy AI Passport（Wi-Fi/UDP）或 RC003 Wireless Bridge（SABR v1）。 */
+export type DeviceMode = "ble" | "passport" | "wireless_bridge";
+
+export type WirelessBridgePhase =
+  | "stopped"
+  | "listening"
+  | "device_linked"
+  | "streaming"
+  | "error";
+
+/** 与 Rust `sayall_core::wireless_bridge::WirelessBridgeSnapshot` 一一对应。 */
+export interface WirelessBridgeSnapshot {
+  phase: WirelessBridgePhase;
+  bridgeId: string | null;
+  device: string | null;
+  /** Bridge accepted this PC's HOST_GRANT (physical-button pairing done). */
+  authorized: boolean;
+  /** HMAC-SHA256 强制认证，或显式开发模式（none）。 */
+  auth: "hmac_sha256" | "none";
+  /** 验签失败丢弃计数（只读诊断）。 */
+  authFailures: number;
+  port: number;
+  packets: number;
+  audioPackets: number;
+  keyEvents: number;
+  badPackets: number;
+  outOfOrder: number;
+  lostPackets: number;
+  lateAudio: number;
+  sessions: number;
+  audioQueueDrops: number;
+  generation: number;
+  lastError: string | null;
+}
+
+/** 与 Rust `wireless_bridge_auth::WirelessBridgeAuthStatus` 一一对应；不含密钥。 */
+export interface WirelessBridgeAuthStatus {
+  configured: boolean;
+  allowUnauthenticated: boolean;
+  error: string | null;
+}
 
 export type PassportPhase =
   | "stopped"
@@ -577,6 +616,7 @@ export interface PlatformSnapshot {
    */
   deviceMode?: DeviceMode;
   passport?: PassportSnapshot;
+  wirelessBridge?: WirelessBridgeSnapshot;
   /** 最近一次模式切换失败原因（成功后清空）。 */
   deviceModeError?: string | null;
 }
@@ -836,6 +876,26 @@ const browserSnapshot: RuntimeSnapshot = {
       lostBlocks: 0,
       outOfOrder: 0,
       badPackets: 0,
+      sessions: 0,
+      audioQueueDrops: 0,
+      generation: 0,
+      lastError: null,
+    },
+    wirelessBridge: {
+      phase: "stopped",
+      bridgeId: null,
+      device: null,
+      authorized: false,
+      auth: "none",
+      authFailures: 0,
+      port: 0,
+      packets: 0,
+      audioPackets: 0,
+      keyEvents: 0,
+      badPackets: 0,
+      outOfOrder: 0,
+      lostPackets: 0,
+      lateAudio: 0,
       sessions: 0,
       audioQueueDrops: 0,
       generation: 0,
@@ -1105,6 +1165,39 @@ export async function setDeviceMode(mode: DeviceMode): Promise<DeviceMode> {
     throw new Error("当前是浏览器预览，无法切换设备模式");
   }
   return invoke<DeviceMode>("set_device_mode", { mode });
+}
+
+/** 查询桥接器配对密钥是否已配置；永远不会返回密钥本身。 */
+export async function getWirelessBridgeAuthStatus(): Promise<WirelessBridgeAuthStatus> {
+  if (!isTauriRuntime()) {
+    return { configured: false, allowUnauthenticated: false, error: null };
+  }
+  return invoke<WirelessBridgeAuthStatus>("get_wireless_bridge_auth_status");
+}
+
+/**
+ * 保存 64 hex 的 32 B 配对密钥（在设备 SoftAP 页面生成）与显式开发开关。
+ * 运行中写入会立即清空重放窗口并结束当前会话。
+ */
+export async function setWirelessBridgeAuth(
+  pskHex: string,
+  allowUnauthenticated: boolean,
+): Promise<WirelessBridgeAuthStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前是浏览器预览，无法配置桥接配对密钥");
+  }
+  return invoke<WirelessBridgeAuthStatus>("set_wireless_bridge_auth", {
+    pskHex,
+    allowUnauthenticated,
+  });
+}
+
+/** 清除配对密钥（桥接通道回到 fail-closed，停止监听）。 */
+export async function clearWirelessBridgeAuth(): Promise<WirelessBridgeAuthStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前是浏览器预览，无法清除桥接配对密钥");
+  }
+  return invoke<WirelessBridgeAuthStatus>("clear_wireless_bridge_auth");
 }
 
 export async function connectRemote(deviceId: string): Promise<ConnectionSnapshot> {

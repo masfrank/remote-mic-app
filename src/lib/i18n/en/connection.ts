@@ -200,6 +200,17 @@ export default {
   "通过蓝牙连接 RC001 / RC003 遥控器":
     "Connect an RC001 / RC003 remote over Bluetooth",
   "通过 Wi-Fi 接收 Passport 的语音": "Receive Passport voice over Wi-Fi",
+  "无线桥接": "Wireless bridge",
+  "通过 Wi-Fi 接收 RC003 无线桥接器的语音与按键":
+    "Receive RC003 wireless bridge voice and keys over Wi-Fi",
+  "桥接器 ID": "Bridge ID",
+  "发现桥接器，等待配对": "Bridge found, waiting for pairing",
+  "按键事件": "Key events",
+  "丢包": "Dropped packets",
+  "乱序": "Out of order",
+  "迟到音频": "Late audio",
+  "请在桥接器上按配对键（BOOT）打开配对窗口；授权后本机可自动重连。":
+    "Press the bridge pairing button (BOOT) to open the pairing window; this PC reconnects automatically after authorization.",
   "等待设备": "Waiting for device",
   "设备已连接": "Device connected",
   "正在接收语音": "Receiving voice",
@@ -210,6 +221,27 @@ export default {
   "会话数": "Sessions",
   "已接收音频": "Audio received",
   "秒": "s",
+  "已配置配对密钥（HMAC-SHA256）": "Pairing key configured (HMAC-SHA256)",
+  "尚未配置配对密钥，桥接通道不会启动":
+    "No pairing key configured; the bridge channel will not start",
+  "当前为未认证开发模式：任何能访问 UDP 33334 的设备都可发送音频和按键，仅用于调试。":
+    "Unauthenticated development mode: any device that can reach UDP 33334 can send audio and keys. Debug only.",
+  "配对密钥（64 位十六进制，在桥接器网页生成）":
+    "Pairing key (64 hex characters, generated on the bridge web page)",
+  "粘贴 64 位十六进制配对密钥": "Paste the 64-character hex pairing key",
+  "允许未认证 v1 报文（仅开发调试）":
+    "Allow unauthenticated v1 packets (development only)",
+  "保存配对密钥": "Save pairing key",
+  "清除配对密钥": "Clear pairing key",
+  "配对密钥必须是 64 个十六进制字符。":
+    "The pairing key must be 64 hexadecimal characters.",
+  "配对密钥已保存；桥接器会重新发起配对。":
+    "Pairing key saved; the bridge will pair again.",
+  "配对密钥已清除；桥接通道已停止。":
+    "Pairing key cleared; the bridge channel stopped.",
+  "验签失败丢弃": "Authentication failures",
+  "请先把本应用升级到支持 v1.1 的版本，再在桥接器网页启用配对密钥；旧版本会拒绝带认证 tag 的报文。":
+    "Upgrade this app to a v1.1-capable build before enabling the pairing key on the bridge; older builds reject authenticated packets.",
   "丢块": "Lost blocks",
   "请让 AI Passport 停留在「AI 语音」界面；只有该界面才会开启 Wi-Fi 语音通道。":
     "Keep AI Passport on its “AI Voice” screen; only that screen opens the Wi-Fi voice channel.",
@@ -217,6 +249,12 @@ export default {
     "Could not switch device mode. Try again later.",
   "Passport 端口 33333 被占用，请关闭其他 Passport 程序后重试。":
     "Port 33333 is already in use. Close the other Passport program and try again.",
+  "Wireless Bridge 端口 33334 被占用，请关闭其他 Bridge 程序后重试。":
+    "UDP 33334 is already in use. Close the other bridge program and try again.",
   "Passport 通道出错，请重试或查看诊断日志。":
     "The Passport channel reported an error. Try again or check the diagnostic log.",
+  "无线桥接通道出错，请重试或查看诊断日志。":
+    "The wireless bridge channel reported an error. Try again or check the diagnostic log.",
+  "请确认桥接器已开启并连接到同一 Wi-Fi；仅 RC003 支持无线桥接。":
+    "Make sure the bridge is powered on and on the same Wi-Fi; only RC003 supports wireless bridging.",
 } as Record<string, string>;

@@ -13,6 +13,7 @@ import type {
   RemoteModel,
   VoiceAudioHealth,
   VoiceSessionState,
+  WirelessBridgePhase,
 } from "./bridge";
 
 const connectionPhases = [
@@ -67,7 +68,7 @@ const remoteButtons = [
   "volume_down",
 ] as const satisfies readonly RemoteButton[];
 const buttonTriggers = ["single", "double", "long"] as const satisfies readonly ButtonTrigger[];
-const deviceModes = ["ble", "passport"] as const satisfies readonly DeviceMode[];
+const deviceModes = ["ble", "passport", "wireless_bridge"] as const satisfies readonly DeviceMode[];
 const passportPhases = [
   "stopped",
   "listening",
@@ -75,6 +76,14 @@ const passportPhases = [
   "streaming",
   "error",
 ] as const satisfies readonly PassportPhase[];
+const wirelessBridgePhases = [
+  "stopped",
+  "listening",
+  "device_linked",
+  "streaming",
+  "error",
+] as const satisfies readonly WirelessBridgePhase[];
+const bridgeAuthModes = ["hmac_sha256", "none"] as const;
 
 describe("Rust and TypeScript IPC contract", () => {
   it("loads the shared platform snapshot through the frontend types", () => {
@@ -125,6 +134,11 @@ describe("Rust and TypeScript IPC contract", () => {
         ...fixture.passport,
         phase: memberOf(fixture.passport.phase, passportPhases),
       },
+      wirelessBridge: {
+        ...fixture.wirelessBridge,
+        phase: memberOf(fixture.wirelessBridge.phase, wirelessBridgePhases),
+        auth: memberOf(fixture.wirelessBridge.auth, bridgeAuthModes),
+      },
       deviceModeError: fixture.deviceModeError,
     };
 
@@ -144,6 +158,7 @@ describe("Rust and TypeScript IPC contract", () => {
       "buttonMapping",
       "deviceMode",
       "passport",
+      "wirelessBridge",
       "deviceModeError",
     ]);
     expectExactKeys(platformSnapshot.connection, [

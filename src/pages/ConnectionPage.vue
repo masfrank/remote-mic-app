@@ -35,10 +35,13 @@ import type {
   Rc003TaskStatus,
   RuntimeSnapshot,
   VoiceInputTool,
+  WirelessBridgeAuthStatus,
+  WirelessBridgeSnapshot,
 } from "../lib/bridge";
 import {
   audioPhaseLabel,
   chordLabel,
+  clearWirelessBridgeAuth,
   connectRemote,
   connectionPhaseLabel,
   disableRc003Capture,
@@ -54,6 +57,7 @@ import {
   getVoiceHoldHotkey,
   getVoiceInputTool,
   getVokieInstallation,
+  getWirelessBridgeAuthStatus,
   isRecommendedVoiceEndpoint,
   listAudioEndpoints,
   openVbCableDownloadPage,
@@ -66,6 +70,7 @@ import {
   setGainDb,
   setOtherVoiceHotkey,
   setVoiceHoldHotkey,
+  setWirelessBridgeAuth,
   setVoiceInputTool,
   startShortcutCapture,
   stopShortcutCapture,
@@ -130,13 +135,25 @@ const deviceMode = computed<DeviceMode>(
 const passport = computed<PassportSnapshot | null>(
   () => props.runtime?.platform.passport ?? null,
 );
+const wirelessBridge = computed<WirelessBridgeSnapshot | null>(
+  () => props.runtime?.platform.wirelessBridge ?? null,
+);
 const passportActive = computed(() => deviceMode.value === "passport");
+const wirelessBridgeActive = computed(
+  () => deviceMode.value === "wireless_bridge",
+);
+const networkModeActive = computed(
+  () => passportActive.value || wirelessBridgeActive.value,
+);
 /** 后端保留的"上次切换失败"原因：启动时切换失败也能在这里看见。 */
 /** 后端错误原文只进控制台；界面按可识别的原因给一句可读文案。 */
 function modeErrorText(raw: string | null): string | null {
   if (!raw) return null;
   if (raw.includes("33333")) {
     return t("Passport 端口 33333 被占用，请关闭其他 Passport 程序后重试。");
+  }
+  if (raw.includes("33334")) {
+    return t("Wireless Bridge 端口 33334 被占用，请关闭其他 Bridge 程序后重试。");
   }
   return t("设备模式切换失败，请稍后重试。");
 }
@@ -181,6 +198,43 @@ const passportAudioSeconds = computed(() =>
   Math.floor((passport.value?.samples ?? 0) / 16_000),
 );
 
+const wirelessBridgePhaseText = computed(() => {
+  if (wirelessBridge.value?.bridgeId && !wirelessBridge.value.authorized) {
+    return t("发现桥接器，等待配对");
+  }
+  switch (wirelessBridge.value?.phase ?? "stopped") {
+    case "listening":
+      return t("等待设备");
+    case "device_linked":
+      return t("设备已连接");
+    case "streaming":
+      return t("正在接收语音");
+    case "error":
+      return t("异常");
+    default:
+      return t("未启动");
+  }
+});
+
+const wirelessBridgePhaseTone = computed(() => {
+  switch (wirelessBridge.value?.phase ?? "stopped") {
+    case "streaming":
+      return "active";
+    case "device_linked":
+      return "success";
+    case "listening":
+      return "warning";
+    case "error":
+      return "error";
+    default:
+      return "pending";
+  }
+});
+
+const wirelessBridgeAudioSeconds = computed(() =>
+  Math.floor((wirelessBridge.value?.audioPackets ?? 0) * 240 / 16_000),
+);
+
 async function chooseDeviceMode(mode: DeviceMode) {
   if (switchingMode.value || mode === deviceMode.value) return;
   switchingMode.value = true;
@@ -198,6 +252,69 @@ async function chooseDeviceMode(mode: DeviceMode) {
     switchingMode.value = false;
   }
 }
+
+// ---- SABR v1.1 配对密钥（仅 UI；密钥本身不进入快照/日志） ----
+const bridgeAuthStatus = ref<WirelessBridgeAuthStatus | null>(null);
+const bridgePskInput = ref("");
+const bridgePskBusy = ref(false);
+const bridgePskMessage = ref("");
+const bridgePskError = ref<string | null>(null);
+const bridgeDevMode = ref(false);
+
+async function loadBridgeAuthStatus() {
+  try {
+    const status = await getWirelessBridgeAuthStatus();
+    bridgeAuthStatus.value = status;
+    bridgeDevMode.value = status.allowUnauthenticated;
+    if (status.error) bridgePskError.value = status.error;
+  } catch (error) {
+    console.error("[connection] get_wireless_bridge_auth_status", error);
+  }
+}
+
+async function saveBridgePsk() {
+  if (bridgePskBusy.value) return;
+  const pskHex = bridgePskInput.value.trim();
+  if (pskHex.length !== 64) {
+    bridgePskError.value = t("配对密钥必须是 64 个十六进制字符。");
+    return;
+  }
+  bridgePskBusy.value = true;
+  bridgePskError.value = null;
+  bridgePskMessage.value = "";
+  try {
+    bridgeAuthStatus.value = await setWirelessBridgeAuth(
+      pskHex,
+      bridgeDevMode.value,
+    );
+    bridgePskInput.value = "";
+    bridgePskMessage.value = t("配对密钥已保存；桥接器会重新发起配对。");
+  } catch (error) {
+    bridgePskError.value = actionErrorText("set_wireless_bridge_auth", error);
+  } finally {
+    bridgePskBusy.value = false;
+  }
+}
+
+async function clearBridgePsk() {
+  if (bridgePskBusy.value) return;
+  bridgePskBusy.value = true;
+  bridgePskError.value = null;
+  bridgePskMessage.value = "";
+  try {
+    bridgeAuthStatus.value = await clearWirelessBridgeAuth();
+    bridgeDevMode.value = bridgeAuthStatus.value.allowUnauthenticated;
+    bridgePskMessage.value = t("配对密钥已清除；桥接通道已停止。");
+  } catch (error) {
+    bridgePskError.value = actionErrorText("clear_wireless_bridge_auth", error);
+  } finally {
+    bridgePskBusy.value = false;
+  }
+}
+
+watch(wirelessBridgeActive, (active) => {
+  if (active) void loadBridgeAuthStatus();
+});
 const audioEndpoints = ref<AudioEndpoint[]>([]);
 const showEndpointList = ref(false);
 const scanningAudio = ref(false);
@@ -1233,6 +1350,7 @@ async function onGainCommit(event: Event): Promise<void> {
 onMounted(async () => {
   window.addEventListener("blur", handleVoiceCaptureBlur);
   void refreshConnection();
+  void loadBridgeAuthStatus();
   void initializeAudio();
   void initializeShortcutSettings();
   void reconcileRc003Capture();
@@ -1317,6 +1435,17 @@ onUnmounted(() => {
           <strong>FoloToy AI Passport</strong>
           <small>{{ t("通过 Wi-Fi 接收 Passport 的语音") }}</small>
         </button>
+        <button
+          class="mode-choice"
+          type="button"
+          role="radio"
+          :aria-checked="deviceMode === 'wireless_bridge'"
+          :disabled="switchingMode"
+          @click="chooseDeviceMode('wireless_bridge')"
+        >
+          <strong>{{ t("无线桥接") }}</strong>
+          <small>{{ t("通过 Wi-Fi 接收 RC003 无线桥接器的语音与按键") }}</small>
+        </button>
       </div>
 
       <p v-if="modeNotice" class="error-text">{{ modeNotice }}</p>
@@ -1354,11 +1483,143 @@ onUnmounted(() => {
           {{ t("请让 AI Passport 停留在「AI 语音」界面；只有该界面才会开启 Wi-Fi 语音通道。") }}
         </p>
       </template>
+
+      <template v-if="wirelessBridgeActive">
+        <div class="status-panel" aria-live="polite">
+          <div class="status-copy">
+            <div class="status-heading">
+              <span class="status-dot" :class="wirelessBridgePhaseTone"></span>
+              <strong>{{ wirelessBridgePhaseText }}</strong>
+            </div>
+            <small v-if="wirelessBridge?.bridgeId">
+              {{ t("桥接器 ID") }}: {{ wirelessBridge.bridgeId }}
+            </small>
+            <small v-if="wirelessBridge?.device">
+              {{ t("设备地址") }}: {{ wirelessBridge.device }}
+            </small>
+          </div>
+        </div>
+
+        <div class="bridge-auth">
+          <p class="bridge-auth-state">
+            <span
+              class="status-dot"
+              :class="bridgeAuthStatus?.configured ? 'success' : 'warning'"
+            ></span>
+            {{
+              bridgeAuthStatus?.configured
+                ? t("已配置配对密钥（HMAC-SHA256）")
+                : t("尚未配置配对密钥，桥接通道不会启动")
+            }}
+          </p>
+          <p
+            v-if="
+              wirelessBridge?.auth === 'none' &&
+              (wirelessBridge?.phase ?? 'stopped') !== 'stopped'
+            "
+            class="error-text"
+          >
+            {{
+              t(
+                "当前为未认证开发模式：任何能访问 UDP 33334 的设备都可发送音频和按键，仅用于调试。",
+              )
+            }}
+          </p>
+          <label class="bridge-auth-label" for="bridge-psk">
+            {{ t("配对密钥（64 位十六进制，在桥接器网页生成）") }}
+          </label>
+          <input
+            id="bridge-psk"
+            v-model="bridgePskInput"
+            class="bridge-auth-input"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="64"
+            :placeholder="t('粘贴 64 位十六进制配对密钥')"
+            :disabled="bridgePskBusy"
+          />
+          <label class="bridge-auth-check">
+            <input v-model="bridgeDevMode" type="checkbox" :disabled="bridgePskBusy" />
+            {{ t("允许未认证 v1 报文（仅开发调试）") }}
+          </label>
+          <div class="bridge-auth-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="bridgePskBusy || bridgePskInput.trim().length !== 64"
+              @click="saveBridgePsk"
+            >
+              {{ t("保存配对密钥") }}
+            </button>
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="bridgePskBusy || !bridgeAuthStatus?.configured"
+              @click="clearBridgePsk"
+            >
+              {{ t("清除配对密钥") }}
+            </button>
+          </div>
+          <p v-if="bridgePskError" class="error-text">{{ bridgePskError }}</p>
+          <p v-else-if="bridgePskMessage" class="operation-message">
+            {{ bridgePskMessage }}
+          </p>
+          <p class="muted bridge-auth-help">
+            {{
+              t(
+                "请先把本应用升级到支持 v1.1 的版本，再在桥接器网页启用配对密钥；旧版本会拒绝带认证 tag 的报文。",
+              )
+            }}
+          </p>
+          <p
+            v-if="(wirelessBridge?.authFailures ?? 0) > 0"
+            class="muted bridge-auth-failures"
+          >
+            {{ t("验签失败丢弃") }}: {{ wirelessBridge?.authFailures }}
+          </p>
+        </div>
+
+        <div class="chip-row">
+          <span class="device-chip">
+            {{ t("会话数") }}: {{ wirelessBridge?.sessions ?? 0 }}
+          </span>
+          <span class="device-chip">
+            {{ t("已接收音频") }}: {{ wirelessBridgeAudioSeconds }} {{ t("秒") }}
+          </span>
+          <span class="device-chip">
+            {{ t("按键事件") }}: {{ wirelessBridge?.keyEvents ?? 0 }}
+          </span>
+          <span class="device-chip">
+            {{ t("丢包") }}:
+            {{ (wirelessBridge?.badPackets ?? 0) + (wirelessBridge?.lostPackets ?? 0) }}
+          </span>
+          <span class="device-chip">
+            {{ t("乱序") }}: {{ wirelessBridge?.outOfOrder ?? 0 }}
+          </span>
+          <span class="device-chip">
+            {{ t("迟到音频") }}: {{ wirelessBridge?.lateAudio ?? 0 }}
+          </span>
+        </div>
+
+        <p v-if="wirelessBridge?.lastError" class="error-text">
+          {{ t("无线桥接通道出错，请重试或查看诊断日志。") }}
+        </p>
+        <p
+          v-if="wirelessBridge?.bridgeId && !wirelessBridge.authorized"
+          class="operation-message"
+        >
+          {{ t("请在桥接器上按配对键（BOOT）打开配对窗口；授权后本机可自动重连。") }}
+        </p>
+        <p v-else class="operation-message">
+          {{ t("请确认桥接器已开启并连接到同一 Wi-Fi；仅 RC003 支持无线桥接。") }}
+        </p>
+      </template>
     </article>
 
     <!-- ============ 设备：遥控器 + 语音设备 ============ -->
     <div class="device-row">
-      <article v-if="!passportActive" class="card">
+      <article v-if="!networkModeActive" class="card">
         <div class="card-title-row">
           <div>
             <h2>{{ t("遥控器连接") }}</h2>

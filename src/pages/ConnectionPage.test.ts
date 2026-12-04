@@ -8,6 +8,7 @@ import type {
   PassportSnapshot,
   Rc003BridgeSnapshot,
   RuntimeSnapshot,
+  WirelessBridgeSnapshot,
 } from "../lib/bridge";
 import { VOICE_HOTKEY_CUSTOM_CAPTURE_ENABLED } from "../lib/feature-flags";
 import { effectiveLanguage } from "../lib/language-state";
@@ -149,6 +150,42 @@ function passportRuntime(
         lostBlocks: 0,
         outOfOrder: 0,
         badPackets: 0,
+        sessions: 0,
+        audioQueueDrops: 0,
+        generation: 0,
+        lastError: null,
+        ...overrides,
+      },
+      deviceModeError,
+    },
+  };
+}
+
+/** Wireless Bridge 模式下的运行时快照；未覆盖的字段沿用 BLE 基线。 */
+function bridgeRuntime(
+  overrides: Partial<WirelessBridgeSnapshot> = {},
+  deviceModeError: string | null = null,
+): RuntimeSnapshot {
+  return {
+    ...runtime,
+    platform: {
+      ...runtime.platform,
+      deviceMode: "wireless_bridge",
+      wirelessBridge: {
+        phase: "listening",
+        bridgeId: null,
+        device: null,
+        authorized: false,
+        auth: "hmac_sha256",
+        authFailures: 0,
+        port: 33334,
+        packets: 0,
+        audioPackets: 0,
+        keyEvents: 0,
+        badPackets: 0,
+        outOfOrder: 0,
+        lostPackets: 0,
+        lateAudio: 0,
         sessions: 0,
         audioQueueDrops: 0,
         generation: 0,
@@ -1812,18 +1849,63 @@ describe("connection page interface language", () => {
     wrapper.unmount();
   });
 
-  it("offers both device modes with Bluetooth selected by default", async () => {
+  it("offers all three device modes with Bluetooth selected by default", async () => {
     const wrapper = mount(ConnectionPage, { props: { runtime } });
     await flushPromises();
 
     const choices = wrapper.findAll(".mode-choice");
-    expect(choices).toHaveLength(2);
+    expect(choices).toHaveLength(3);
     expect(choices[0].attributes("aria-checked")).toBe("true");
     expect(choices[0].text()).toContain("蓝牙设备");
     expect(choices[1].attributes("aria-checked")).toBe("false");
     expect(choices[1].text()).toContain("FoloToy AI Passport");
-    // BLE 模式下不出现 Passport 状态与会话统计。
+    expect(choices[2].attributes("aria-checked")).toBe("false");
+    expect(choices[2].text()).toContain("无线桥接");
+    // BLE 模式下不出现 Passport / Bridge 状态与会话统计。
     expect(wrapper.text()).not.toContain("尚未发现设备");
+    wrapper.unmount();
+  });
+
+  it("shows the Wireless Bridge link state and hides Bluetooth connection actions", async () => {
+    const wrapper = mount(ConnectionPage, {
+      props: {
+        runtime: bridgeRuntime({
+          phase: "device_linked",
+          bridgeId: "00000000000000aa",
+          device: "192.168.110.79:33334",
+          authorized: true,
+          keyEvents: 12,
+        }),
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("设备已连接");
+    expect(wrapper.text()).toContain("192.168.110.79:33334");
+    expect(wrapper.text()).toContain("00000000000000aa");
+    expect(wrapper.text()).not.toContain("遥控器连接");
+    expect(wrapper.findAll(".mode-choice")[2].attributes("aria-checked")).toBe(
+      "true",
+    );
+    wrapper.unmount();
+  });
+
+  it("shows a pairing hint for a discovered but unauthorized bridge", async () => {
+    const wrapper = mount(ConnectionPage, {
+      props: {
+        runtime: bridgeRuntime({
+          phase: "listening",
+          bridgeId: "00000000000000aa",
+          device: "192.168.110.79:33334",
+          authorized: false,
+        }),
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("发现桥接器，等待配对");
+    expect(wrapper.text()).toContain("配对键（BOOT）");
+    expect(wrapper.text()).not.toContain("设备已连接");
     wrapper.unmount();
   });
 
@@ -1858,7 +1940,7 @@ describe("connection page interface language", () => {
     wrapper.unmount();
   });
 
-  it("disables both mode choices while switching and surfaces failures", async () => {
+  it("disables all mode choices while switching and surfaces failures", async () => {
     let rejectSwitch: ((error: Error) => void) | undefined;
     mocks.setDeviceMode.mockImplementation(
       () =>
@@ -1876,6 +1958,7 @@ describe("connection page interface language", () => {
     expect(mocks.setDeviceMode).toHaveBeenCalledWith("passport");
     expect(choices[0].attributes("disabled")).toBeDefined();
     expect(choices[1].attributes("disabled")).toBeDefined();
+    expect(choices[2].attributes("disabled")).toBeDefined();
     expect(wrapper.text()).toContain("切换中");
 
     rejectSwitch?.(new Error("绑定 UDP 33333 失败"));
