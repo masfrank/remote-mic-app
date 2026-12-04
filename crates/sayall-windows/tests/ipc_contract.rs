@@ -79,6 +79,7 @@ fn rust_serialization_matches_the_shared_windows_runtime_contract() {
             },
             device_mode: sayall_core::DeviceMode::Ble,
             passport: Default::default(),
+            wireless_bridge: Default::default(),
             device_mode_error: None,
         },
         "pairedRemotes": [

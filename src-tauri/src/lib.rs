@@ -37,6 +37,7 @@ mod startup;
 mod transcripts;
 mod updater;
 mod usage;
+mod wireless_bridge_auth;
 
 use diagnostics::DiagnosticReport;
 use membership::{
@@ -600,6 +601,8 @@ struct AppState {
     update_completed_version: std::sync::Mutex<Option<String>>,
     /// 回眸本地归档（`%LOCALAPPDATA%\SayAll\transcripts\v1`）。
     transcripts: Arc<transcripts::TranscriptStore>,
+    /// SABR v1.1 认证配置文件路径（与 settings.json 同目录，密钥不进入设置）。
+    bridge_auth_path: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for AppState {
@@ -1246,6 +1249,66 @@ async fn set_device_mode(
     })
     .await
     .map_err(|error| format!("切换设备模式任务失败：{error}"))?
+}
+
+/// 查询 Wireless Bridge 配对密钥配置状态；永不返回密钥。
+#[tauri::command]
+fn get_wireless_bridge_auth_status(
+    state: tauri::State<'_, AppState>,
+) -> wireless_bridge_auth::WirelessBridgeAuthStatus {
+    wireless_bridge_auth::status(&state.bridge_auth_path)
+}
+
+/// 保存 32 B PSK（64 hex）与显式开发开关；运行中立即生效并重置会话。
+#[tauri::command]
+async fn set_wireless_bridge_auth(
+    psk_hex: String,
+    allow_unauthenticated: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<wireless_bridge_auth::WirelessBridgeAuthStatus, String> {
+    let path = state.bridge_auth_path.clone();
+    let platform = Arc::clone(&state.platform);
+    tauri::async_runtime::spawn_blocking(move || {
+        wireless_bridge_auth::save(&path, &psk_hex, allow_unauthenticated)?;
+        match wireless_bridge_auth::load(&path)? {
+            wireless_bridge_auth::BridgeAuthLoad::Configured {
+                psk,
+                allow_unauthenticated,
+            } => platform
+                .set_wireless_bridge_auth(Some(psk), allow_unauthenticated)
+                .map_err(|error| error.to_string())?,
+            wireless_bridge_auth::BridgeAuthLoad::Unconfigured {
+                allow_unauthenticated,
+            } => platform
+                .set_wireless_bridge_auth(None, allow_unauthenticated)
+                .map_err(|error| error.to_string())?,
+        }
+        Ok(wireless_bridge_auth::status(&path))
+    })
+    .await
+    .map_err(|error| format!("保存配对密钥任务失败：{error}"))?
+}
+
+/// 清除配对密钥并回到 fail-closed 状态；桥接通道会停止。
+#[tauri::command]
+async fn clear_wireless_bridge_auth(
+    state: tauri::State<'_, AppState>,
+) -> Result<wireless_bridge_auth::WirelessBridgeAuthStatus, String> {
+    let path = state.bridge_auth_path.clone();
+    let platform = Arc::clone(&state.platform);
+    tauri::async_runtime::spawn_blocking(move || {
+        wireless_bridge_auth::clear(&path)?;
+        // 清除后 fail closed 是预期结果：该方法会先停止运行中的 bridge，
+        // 再返回“未配置 PSK”错误。这里记录但不算命令失败。
+        if let Err(error) = platform.set_wireless_bridge_auth(None, false) {
+            sayall_windows::gatt_note(format!(
+                "wireless_bridge auth action=clear result=fail_closed reason={error}"
+            ));
+        }
+        Ok(wireless_bridge_auth::status(&path))
+    })
+    .await
+    .map_err(|error| format!("清除配对密钥任务失败：{error}"))?
 }
 
 #[tauri::command]
@@ -4921,6 +4984,16 @@ fn create_platform() -> Arc<dyn PlatformRuntime> {
     Arc::new(WindowsPlatform::default())
 }
 
+fn generate_wireless_bridge_host_id() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(1);
+    let mixed = nanos ^ nanos.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+    mixed.max(1)
+}
+
 /// 语义按键边沿/手势 → Tauri 事件（button-edge / button-gesture）。
 /// 引擎线程回调，Emitter::emit 线程安全。
 fn register_button_events(platform: &Arc<dyn PlatformRuntime>, app: tauri::AppHandle) {
@@ -4989,9 +5062,11 @@ fn spawn_raw_input_supervisor(platform: Arc<dyn PlatformRuntime>) {
             let mut initial_attempt_pending = true;
             loop {
                 let phase = platform.raw_input_snapshot().phase;
-                let should_start = phase == sayall_windows::raw_input::RawInputPhase::Failed
-                    || (initial_attempt_pending
-                        && phase == sayall_windows::raw_input::RawInputPhase::Stopped);
+                let bridge_mode = platform.device_mode() == DeviceMode::WirelessBridge;
+                let should_start = !bridge_mode
+                    && (phase == sayall_windows::raw_input::RawInputPhase::Failed
+                        || (initial_attempt_pending
+                            && phase == sayall_windows::raw_input::RawInputPhase::Stopped));
                 if should_start {
                     let _ = platform.start_raw_input();
                 }
@@ -5374,6 +5449,8 @@ pub fn run() {
             let launch_settings_path = settings_path.clone();
             // 统计独立于 settings.json：其它构建/版本写设置时不会覆盖统计字段。
             let usage_statistics_path = settings_path.with_file_name(usage::USAGE_FILE_NAME);
+            // SABR v1.1 认证配置独立存放：不进入 settings.json 的导出/导入路径。
+            let bridge_auth_path = settings_path.with_file_name(wireless_bridge_auth::FILE_NAME);
             let settings = SettingsStore::new(settings_path);
             // 向导迁移判定：必须在任何设置写入之前执行（首次引入时的老用户直接标记
             // 完成，全新安装从欢迎开始；设计稿 §6.2）。失败不阻断启动，命令层会重试。
@@ -5599,14 +5676,72 @@ pub fn run() {
             // 恢复使用）。该机制已按产品决策移除（会断开全部蓝牙设备），
             // 不再预热、不再请求无线电控制权限。
             let platform = create_platform();
+            // Bridge host identity is install-persistent: the bridge stores it in
+            // its authorized-host list. Generate once for old configs and pass it
+            // into the runtime before any mode switch/start.
+            let bridge_host_id = match saved_settings.wireless_bridge_host_id {
+                Some(id) if id != 0 => id,
+                _ => {
+                    let id = generate_wireless_bridge_host_id();
+                    if let Err(error) = settings.save_wireless_bridge_host_id(id) {
+                        sayall_windows::gatt_note(format!(
+                            "wireless_bridge identity=host action=persist result=failed reason={error}"
+                        ));
+                    }
+                    id
+                }
+            };
+            platform.set_wireless_bridge_host_id(bridge_host_id);
+            // v1.1：在恢复设备模式前载入 PSK。文件缺失/损坏时保持 fail closed，
+            // 绝不自动回落无认证 v1；显式 allowUnauthenticatedV1 才进入开发模式。
+            match wireless_bridge_auth::load(&bridge_auth_path) {
+                Ok(wireless_bridge_auth::BridgeAuthLoad::Configured {
+                    psk,
+                    allow_unauthenticated,
+                }) => {
+                    if let Err(error) = platform.set_wireless_bridge_auth(Some(psk), allow_unauthenticated)
+                    {
+                        sayall_windows::gatt_note(format!(
+                            "wireless_bridge auth action=apply result=failed reason={error}"
+                        ));
+                    } else {
+                        sayall_windows::gatt_note(format!(
+                            "wireless_bridge auth action=load configured=true mode={}",
+                            if allow_unauthenticated { "none" } else { "hmac_sha256" }
+                        ));
+                    }
+                }
+                Ok(wireless_bridge_auth::BridgeAuthLoad::Unconfigured {
+                    allow_unauthenticated: true,
+                }) => {
+                    // 文件显式开启开发模式（无 PSK）。
+                    let _ = platform.set_wireless_bridge_auth(None, true);
+                    sayall_windows::gatt_note(
+                        "wireless_bridge auth action=load configured=false mode=none reason=allow_unauthenticated_v1"
+                            .to_owned(),
+                    );
+                }
+                Ok(wireless_bridge_auth::BridgeAuthLoad::Unconfigured { .. }) => {}
+                Err(error) => {
+                    sayall_windows::gatt_note(format!(
+                        "wireless_bridge auth action=load result=failed reason={error}"
+                    ));
+                    eprintln!("Wireless Bridge 认证配置无效：{error}");
+                    platform.set_wireless_bridge_auth_error(Some(error));
+                }
+            }
             // P2：按持久化配置恢复设备模式。Passport 启动失败时保持 BLE 模式，
             // 失败原因写进 `device_mode_error`（连接页可见），不静默假装已切换。
             if saved_settings.device_mode != DeviceMode::Ble {
                 if let Err(error) = platform.switch_device_mode(saved_settings.device_mode) {
                     sayall_windows::gatt_note(format!(
-                        "device_mode action=startup mode=passport result=failed reason={error}"
+                        "device_mode action=startup mode={:?} result=failed reason={error}",
+                        saved_settings.device_mode
                     ));
-                    eprintln!("按保存的设置启动 Passport 模式失败：{error}");
+                    eprintln!(
+                        "按保存的设置启动 {:?} 模式失败：{error}",
+                        saved_settings.device_mode
+                    );
                 }
             }
             // 个人中心统计：平台层只排队，应用层每秒批量落盘；启动即开始消费，
@@ -5748,7 +5883,9 @@ pub fn run() {
             }
 
             #[cfg(windows)]
-            if saved_settings.device_mode == DeviceMode::Ble {
+            // 以**实际**模式恢复 BLE：saved mode 是 Bridge/Passport 但启动切换
+            // 失败时，模式仍是 Ble，此时必须按 selected_remote_id 恢复连接。
+            if platform.device_mode() == DeviceMode::Ble {
                 if let Some(device_id) = saved_settings.selected_remote_id {
                     if let Err(error) = platform.restore_remote(device_id) {
                         eprintln!(
@@ -5948,6 +6085,7 @@ pub fn run() {
                     completed_update.then(|| app.package_info().version.to_string()),
                 ),
                 transcripts: transcript_store,
+                bridge_auth_path,
             });
             app.manage(recommendations::RecommendationsState::default());
             // 按键宿主进程（切片 1：骨架/握手/生命周期；钩子迁移见后续切片）：
@@ -6075,6 +6213,9 @@ pub fn run() {
         connect_remote,
         disconnect_remote,
         set_device_mode,
+        get_wireless_bridge_auth_status,
+        set_wireless_bridge_auth,
+        clear_wireless_bridge_auth,
         list_audio_endpoints,
         get_audio_snapshot,
         select_audio_endpoint,
@@ -6213,6 +6354,9 @@ pub fn run() {
         connect_remote,
         disconnect_remote,
         set_device_mode,
+        get_wireless_bridge_auth_status,
+        set_wireless_bridge_auth,
+        clear_wireless_bridge_auth,
         list_audio_endpoints,
         get_audio_snapshot,
         select_audio_endpoint,

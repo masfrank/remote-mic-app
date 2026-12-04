@@ -294,6 +294,7 @@ mod tests {
             },
             device_mode: sayall_core::DeviceMode::Ble,
             passport: Default::default(),
+            wireless_bridge: Default::default(),
             device_mode_error: None,
         };
         let send_input = SendInputSnapshot {

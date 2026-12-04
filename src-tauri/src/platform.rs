@@ -17,10 +17,22 @@ pub trait PlatformRuntime: Debug + Send + Sync {
     fn connection_snapshot(&self) -> ConnectionSnapshot;
     fn connect_remote(&self, device_id: String) -> Result<ConnectionSnapshot, PlatformError>;
     fn disconnect_remote(&self) -> Result<ConnectionSnapshot, PlatformError>;
-    /// 当前设备模式；不支持双模式的平台默认 BLE。
+    /// Current device mode; unsupported hosts default to BLE.
     fn device_mode(&self) -> sayall_core::DeviceMode {
         sayall_core::DeviceMode::Ble
     }
+    /// Persistent PC identity for the Bridge paired-host allow-list.
+    fn set_wireless_bridge_host_id(&self, _host_id: u64) {}
+    /// SABR v1.1 认证配置；非 Windows/仿真主机接受但不起桥接通道。
+    fn set_wireless_bridge_auth(
+        &self,
+        _psk: Option<[u8; sayall_core::wireless_bridge::PSK_BYTES]>,
+        _allow_unauthenticated: bool,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    /// 认证配置文件损坏时的 fail-closed 原因（不含密钥）。
+    fn set_wireless_bridge_auth_error(&self, _error: Option<String>) {}
     /// 切换设备模式；默认只接受 BLE（仿真/非 Windows 主机没有 Passport 通道）。
     fn switch_device_mode(&self, mode: sayall_core::DeviceMode) -> Result<(), PlatformError> {
         if mode == sayall_core::DeviceMode::Ble {
@@ -216,6 +228,22 @@ impl PlatformRuntime for WindowsPlatform {
 
     fn device_mode(&self) -> sayall_core::DeviceMode {
         WindowsPlatform::device_mode(self)
+    }
+
+    fn set_wireless_bridge_host_id(&self, host_id: u64) {
+        WindowsPlatform::set_wireless_bridge_host_id(self, host_id);
+    }
+
+    fn set_wireless_bridge_auth(
+        &self,
+        psk: Option<[u8; sayall_core::wireless_bridge::PSK_BYTES]>,
+        allow_unauthenticated: bool,
+    ) -> Result<(), PlatformError> {
+        WindowsPlatform::set_wireless_bridge_auth(self, psk, allow_unauthenticated)
+    }
+
+    fn set_wireless_bridge_auth_error(&self, error: Option<String>) {
+        WindowsPlatform::set_wireless_bridge_auth_error(self, error);
     }
 
     fn switch_device_mode(&self, mode: sayall_core::DeviceMode) -> Result<(), PlatformError> {
@@ -443,11 +471,15 @@ impl PlatformRuntime for WindowsPlatform {
     }
 
     fn shutdown_for_exit(&self, timeout: std::time::Duration) -> Result<(), PlatformError> {
-        // 先停 Passport：释放按住键、中断音频会话并 join 线程，再做 BLE 收尾。
-        // 退出走 `process::exit`，析构不会执行，所以必须在这里显式停。
+        // 先停两个 Wi-Fi 模式：释放按住键、中断音频会话、尽力发送 SESSION_RELEASE
+        // 并 join 线程，再做 BLE 收尾。退出走 `process::exit`，析构不会执行，
+        // 所以必须在这里显式停（三种模式都要覆盖）。
+        let bridge = self.stop_wireless_bridge();
         let passport = self.stop_passport();
         let ble = self.shutdown_ble_for_exit(timeout);
-        passport.and(ble)
+        bridge?;
+        passport?;
+        ble
     }
 }
 
@@ -832,6 +864,7 @@ mod simulation {
                 button_mapping: self.button_mapping_snapshot(),
                 device_mode: sayall_core::DeviceMode::Ble,
                 passport: Default::default(),
+                wireless_bridge: Default::default(),
                 device_mode_error: None,
             }
         }

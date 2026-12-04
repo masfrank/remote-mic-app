@@ -58,6 +58,12 @@ impl SettingsStore {
         })
     }
 
+    pub fn save_wireless_bridge_host_id(&self, host_id: u64) -> Result<(), String> {
+        self.update("保存无线桥接主机身份", move |settings| {
+            settings.wireless_bridge_host_id = Some(host_id);
+        })
+    }
+
     pub fn save_audio_endpoint(
         &self,
         endpoint_id: String,
@@ -860,16 +866,24 @@ mod tests {
         store.save_device_mode(DeviceMode::Passport).unwrap();
         // 重新读取（模拟重启）必须恢复 Passport。
         assert_eq!(store.load().unwrap().device_mode, DeviceMode::Passport);
+        store.save_device_mode(DeviceMode::WirelessBridge).unwrap();
+        assert_eq!(
+            store.load().unwrap().device_mode,
+            DeviceMode::WirelessBridge
+        );
+        store.save_wireless_bridge_host_id(42).unwrap();
+        assert_eq!(store.load().unwrap().wireless_bridge_host_id, Some(42));
 
         // 旧版本配置没有该字段：读出来回退 BLE，且不报错。
         fs::write(
             &path,
-            r#"{"schema_version":7,"gain_db":0.0,"voice_trigger_mode":"hold"}"#,
+            r#"{"schema_version":7,"gain_db":0.0,"voice_trigger_mode":"hold","selected_remote_id":"remote-1"}"#,
         )
         .unwrap();
         let legacy = store.load().unwrap();
         assert_eq!(legacy.device_mode, DeviceMode::Ble);
-        assert_eq!(legacy.schema_version, 8);
+        assert_eq!(legacy.schema_version, 9);
+        assert_eq!(legacy.selected_remote_id.as_deref(), Some("remote-1"));
 
         let _ = fs::remove_file(&path);
     }

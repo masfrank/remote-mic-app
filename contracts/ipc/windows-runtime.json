@@ -81,6 +81,26 @@
       "generation": 0,
       "lastError": null
     },
+    "wirelessBridge": {
+      "phase": "stopped",
+      "bridgeId": null,
+      "device": null,
+      "authorized": false,
+      "auth": "none",
+      "authFailures": 0,
+      "port": 0,
+      "packets": 0,
+      "audioPackets": 0,
+      "keyEvents": 0,
+      "badPackets": 0,
+      "outOfOrder": 0,
+      "lostPackets": 0,
+      "lateAudio": 0,
+      "sessions": 0,
+      "audioQueueDrops": 0,
+      "generation": 0,
+      "lastError": null
+    },
     "deviceModeError": null
   },
   "pairedRemotes": [

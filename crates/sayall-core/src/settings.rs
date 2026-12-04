@@ -87,7 +87,8 @@ impl AppIconIdentifier {
 /// 6 = 2026-10-25 回眸开关（默认关闭，字段向后兼容）。
 /// 7 = 2026-10-25 回眸原始录音开关（默认关闭，只有回眸开启时生效）。
 /// 8 = 2026-11-03 设备模式（BLE / Passport，默认 BLE；旧配置缺字段即 BLE）。
-const CURRENT_SCHEMA_VERSION: u32 = 8;
+/// 9 = 2026-11-05 新增 Wireless Bridge（SABR v1，默认仍 BLE；旧配置缺字段即 BLE）。
+const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// `app_icon` 被视为"用户真实选择"的最低代次（2026-10-04）。
 ///
@@ -95,16 +96,16 @@ const CURRENT_SCHEMA_VERSION: u32 = 8;
 /// 用户没做过选择——升级时一律改用几何鸭；从 4 起（本版本写下的选择）才认用户的值。
 const APP_ICON_CHOICE_MIN_SCHEMA_VERSION: u32 = 4;
 
-/// 设备模式：「蓝牙遥控器」与「FoloToy AI Passport（Wi-Fi/UDP）」。
-///
-/// 两种模式互斥，同一时间只有一个 Runtime 活动。旧配置没有该字段时默认 `Ble`；
-/// 非法值也回退 `Ble`（诊断由 `src-tauri` 的配置解析处记录，见 `settings::parse_settings`）。
+/// 设备模式：「蓝牙遥控器」「FoloToy AI Passport（Wi-Fi/UDP）」与
+/// 「Wireless Bridge（SABR v1 / RC003）」。三种模式互斥，同一时间只有一个
+/// Runtime 活动。旧配置没有该字段时默认 `Ble`；非法值也回退 `Ble`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceMode {
     #[default]
     Ble,
     Passport,
+    WirelessBridge,
 }
 
 /// 非法或缺失一律回退 `Ble`，且不能让整个配置文件解析失败。
@@ -115,6 +116,7 @@ where
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(match value.as_str() {
         Some("passport") => DeviceMode::Passport,
+        Some("wireless_bridge") => DeviceMode::WirelessBridge,
         _ => DeviceMode::Ble,
     })
 }
@@ -127,6 +129,10 @@ pub struct AppSettings {
     /// 当前设备模式；`Ble` 是默认值，旧配置缺字段时落回这里。
     #[serde(default, deserialize_with = "deserialize_device_mode")]
     pub device_mode: DeviceMode,
+    /// PC 安装级 Bridge host_id（HOST_GRANT 的 host_id；桥接器授权列表据此识别本机）。
+    /// 旧配置缺字段时为 None，由应用层生成并落盘。
+    #[serde(default)]
+    pub wireless_bridge_host_id: Option<u64>,
     pub audio_endpoint_id: Option<String>,
     pub audio_endpoint_name: Option<String>,
     pub gain_db: f32,
@@ -194,6 +200,7 @@ impl Default for AppSettings {
             schema_version: CURRENT_SCHEMA_VERSION,
             selected_remote_id: None,
             device_mode: DeviceMode::Ble,
+            wireless_bridge_host_id: None,
             audio_endpoint_id: None,
             audio_endpoint_name: None,
             gain_db: 0.0,
@@ -508,28 +515,57 @@ mod tests {
     fn device_mode_defaults_to_ble_and_round_trips() {
         assert_eq!(AppSettings::default().device_mode, DeviceMode::Ble);
 
-        let passport = AppSettings {
-            device_mode: DeviceMode::Passport,
-            ..AppSettings::default()
-        };
-        let encoded = serde_json::to_string(&passport).unwrap();
-        assert!(encoded.contains("\"device_mode\":\"passport\""));
-        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.device_mode, DeviceMode::Passport);
+        for (mode, token) in [
+            (DeviceMode::Passport, "passport"),
+            (DeviceMode::WirelessBridge, "wireless_bridge"),
+        ] {
+            let settings = AppSettings {
+                device_mode: mode,
+                ..AppSettings::default()
+            };
+            let encoded = serde_json::to_string(&settings).unwrap();
+            assert!(encoded.contains(&format!("\"device_mode\":\"{token}\"")));
+            let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded.device_mode, mode);
+        }
     }
 
     #[test]
     fn legacy_settings_without_device_mode_fall_back_to_ble() {
         let legacy: AppSettings = serde_json::from_str(
-            r#"{"schema_version":7,"gain_db":0.0,"voice_trigger_mode":"hold"}"#,
+            r#"{"schema_version":7,"gain_db":0.0,"voice_trigger_mode":"hold","selected_remote_id":"remote-1"}"#,
         )
         .unwrap();
         assert_eq!(legacy.device_mode, DeviceMode::Ble);
 
-        // 迁移只推进代次，不改变模式。
+        // 迁移只推进代次，不改变模式，也不丢 selected_remote_id。
         let normalized = legacy.normalized();
-        assert_eq!(normalized.schema_version, 8);
+        assert_eq!(normalized.schema_version, 9);
         assert_eq!(normalized.device_mode, DeviceMode::Ble);
+        assert_eq!(normalized.selected_remote_id.as_deref(), Some("remote-1"));
+    }
+
+    #[test]
+    fn wireless_bridge_host_id_is_optional_and_round_trips() {
+        assert_eq!(AppSettings::default().wireless_bridge_host_id, None);
+
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"schema_version":9,"gain_db":0.0,"voice_trigger_mode":"hold","wireless_bridge_host_id":42}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.wireless_bridge_host_id, Some(42));
+
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert!(encoded.contains("\"wireless_bridge_host_id\":42"));
+        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.wireless_bridge_host_id, Some(42));
+
+        // 旧配置没有该字段：保持 None，由应用层生成一次并落盘。
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"schema_version":8,"gain_db":0.0,"voice_trigger_mode":"hold"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.wireless_bridge_host_id, None);
     }
 
     #[test]
