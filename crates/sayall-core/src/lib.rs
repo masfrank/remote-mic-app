@@ -10,6 +10,7 @@ pub mod settings;
 pub mod statistics;
 pub mod transcripts;
 pub mod voice;
+pub mod wireless_bridge;
 
 pub use adpcm::{ImaAdpcmDecoder, NibbleOrder};
 pub use atvv::{AtvvCapabilities, AtvvCommand, AtvvControlEvent, AtvvError, AtvvUuids};
