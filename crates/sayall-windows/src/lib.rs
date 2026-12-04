@@ -149,6 +149,9 @@ pub mod vokie;
 pub mod wake_signal;
 #[cfg(windows)]
 mod wetype_revive;
+/// RC003 Wireless Bridge（SABR v1 / UDP 33334）主机端通道。
+#[cfg(windows)]
+pub mod wireless_bridge;
 // 录入会话的微信输入法麦克风观测（模块本体私有，仅导出这两个读数入口）。
 #[cfg(windows)]
 pub use wetype_revive::{capture_mic_baseline, capture_mic_verdict};
@@ -172,6 +175,8 @@ pub struct PlatformSnapshot {
     pub device_mode: DeviceMode,
     /// Passport 通道状态；BLE 模式下恒为 `Stopped`。
     pub passport: sayall_core::passport::PassportSnapshot,
+    /// RC003 Wireless Bridge（SABR v1）状态；非 Bridge 模式下恒为 `Stopped`。
+    pub wireless_bridge: sayall_core::wireless_bridge::WirelessBridgeSnapshot,
     /// 最近一次模式切换失败的原因（成功后清空）；用于启动时失败也可被界面看见。
     pub device_mode_error: Option<String>,
 }
@@ -597,6 +602,18 @@ pub struct WindowsPlatform {
     /// 未启动时不占端口、不起线程，BLE 行为完全不变。
     #[cfg(windows)]
     passport: Arc<passport::PassportRuntime>,
+    /// RC003 Wireless Bridge（SABR v1）通道；与 Passport 一样按模式显式启停。
+    #[cfg(windows)]
+    wireless_bridge: Arc<wireless_bridge::WirelessBridgeRuntime>,
+    /// 进入 Bridge 模式前 Raw Input 是否在运行；离开时按原状态恢复。
+    #[cfg(windows)]
+    bridge_raw_input_paused: Arc<AtomicBool>,
+    /// 进入 Bridge 前增强捕获（RC003 helper）的用户偏好；离开时恢复。
+    #[cfg(windows)]
+    bridge_enhanced_capture_saved: Arc<Mutex<Option<bool>>>,
+    /// 最近一次 BLE 连接目标，仅用于 Ble→Bridge 启动失败时回滚重连。
+    #[cfg(windows)]
+    last_ble_device_id: Arc<Mutex<Option<String>>>,
     /// P2 设备模式与切换互斥：同一时间只允许一个设备 Runtime 活动。
     device_mode: Arc<Mutex<DeviceMode>>,
     mode_switch: Arc<Mutex<()>>,
@@ -700,6 +717,60 @@ impl passport::VoiceAudio for PassportAudio {
     }
 }
 
+#[cfg(windows)]
+fn bridge_audio_error(error: PlatformError) -> wireless_bridge::BridgeAudioError {
+    use wireless_bridge::BridgeAudioError;
+    match error {
+        PlatformError::AudioBusy => BridgeAudioError::Busy,
+        PlatformError::AudioQueueOverflow => BridgeAudioError::Overflow,
+        other => BridgeAudioError::Other(other.to_string()),
+    }
+}
+
+#[cfg(windows)]
+impl wireless_bridge::BridgeAudio for PassportAudio {
+    fn begin(&self, generation: u64) -> Result<(), wireless_bridge::BridgeAudioError> {
+        self.audio
+            .begin_session(generation)
+            .map(|_| ())
+            .map_err(bridge_audio_error)
+    }
+
+    fn enqueue(
+        &self,
+        generation: u64,
+        samples: Vec<i16>,
+    ) -> Result<(), wireless_bridge::BridgeAudioError> {
+        self.audio
+            .enqueue_samples(generation, samples)
+            .map_err(bridge_audio_error)
+    }
+
+    fn finish(&self, generation: u64) -> Result<(), wireless_bridge::BridgeAudioError> {
+        self.audio
+            .finish_session(generation)
+            .map(|_| ())
+            .map_err(bridge_audio_error)
+    }
+
+    fn interrupt_if_generation(
+        &self,
+        generation: u64,
+    ) -> Result<(), wireless_bridge::BridgeAudioError> {
+        self.audio
+            .interrupt_session_if_generation(generation)
+            .map(|_| ())
+            .map_err(bridge_audio_error)
+    }
+
+    fn ready(&self) -> bool {
+        matches!(
+            self.audio.snapshot().phase,
+            AudioPhase::Ready | AudioPhase::Streaming
+        )
+    }
+}
+
 /// Passport 按住说话：与 BLE 路径共用"切输入法 + 按住/释放同一和弦"的语义。
 ///
 /// 这里只复用两条原语，不复制 `ble.rs` 里那套 marker 校验/救回阶梯——那是
@@ -778,6 +849,21 @@ impl passport::HoldKey for PassportHold {
                 crate::wetype_revive::WetypeReaction::Unknown => "unknown",
             }
         ));
+    }
+}
+
+#[cfg(windows)]
+impl wireless_bridge::BridgeHold for PassportHold {
+    fn press(&self) -> Result<(), String> {
+        passport::HoldKey::press(self)
+    }
+
+    fn release(&self) -> Result<(), String> {
+        passport::HoldKey::release(self)
+    }
+
+    fn ready(&self) -> bool {
+        passport::HoldKey::ready(self)
     }
 }
 
@@ -862,22 +948,39 @@ impl Default for WindowsPlatform {
             raw_input_windows::set_device_arrived_notify(Box::new(move || {
                 arrived_runtime.notify_remote_device_arrived();
             }));
+            let bridge_audio = Arc::new(PassportAudio {
+                audio: Arc::clone(&audio),
+            });
+            let bridge_hold = Arc::new(PassportHold {
+                send_input: Arc::clone(&send_input),
+                chord: Arc::clone(&voice_hold_hotkey),
+                tool: Arc::clone(&voice_input_tool),
+                pending_probe: Mutex::new(None),
+                last_probe: Mutex::new(None),
+            });
             let passport = Arc::new(
                 passport::PassportRuntime::new(passport::PassportConfig {
-                    audio: Arc::new(PassportAudio {
-                        audio: Arc::clone(&audio),
-                    }),
-                    hold: Arc::new(PassportHold {
-                        send_input: Arc::clone(&send_input),
-                        chord: Arc::clone(&voice_hold_hotkey),
-                        tool: Arc::clone(&voice_input_tool),
-                        pending_probe: Mutex::new(None),
-                        last_probe: Mutex::new(None),
-                    }),
+                    audio: Arc::clone(&bridge_audio) as Arc<dyn passport::VoiceAudio>,
+                    hold: Arc::clone(&bridge_hold) as Arc<dyn passport::HoldKey>,
                     engine: Some(button_mapping.sender()),
                     port: passport::PORT,
                     extra_peers: Vec::new(),
                 })
+                .with_gain(Arc::clone(&gain_db)),
+            );
+            let wireless_bridge = Arc::new(
+                wireless_bridge::WirelessBridgeRuntime::new(
+                    wireless_bridge::WirelessBridgeConfig {
+                        audio: Arc::clone(&bridge_audio) as Arc<dyn wireless_bridge::BridgeAudio>,
+                        hold: Arc::clone(&bridge_hold) as Arc<dyn wireless_bridge::BridgeHold>,
+                        engine: Some(button_mapping.sender()),
+                        port: wireless_bridge::PORT,
+                        // src-tauri 在 setup 里读取独立认证文件后，通过
+                        // `set_wireless_bridge_auth` 注入 PSK；未注入前 fail closed。
+                        psk: None,
+                        allow_unauthenticated: false,
+                    },
+                )
                 .with_gain(Arc::clone(&gain_db)),
             );
             // P1 的隐藏开发开关在 P2 由正式模式切换取代：启动时按持久化配置
@@ -901,6 +1004,10 @@ impl Default for WindowsPlatform {
                 enhanced_capture_enabled: Arc::new(AtomicBool::new(false)),
                 send_input,
                 passport,
+                wireless_bridge,
+                bridge_raw_input_paused: Arc::new(AtomicBool::new(false)),
+                bridge_enhanced_capture_saved: Arc::new(Mutex::new(None)),
+                last_ble_device_id: Arc::new(Mutex::new(None)),
                 device_mode: Arc::new(Mutex::new(DeviceMode::Ble)),
                 mode_switch: Arc::new(Mutex::new(())),
                 mode_error: Arc::new(Mutex::new(None)),
@@ -1088,38 +1195,69 @@ impl WindowsPlatform {
     fn switch_device_mode_inner(&self, mode: DeviceMode) -> Result<(), PlatformError> {
         let _guard = lock(&self.mode_switch);
         let current = self.device_mode();
+        #[cfg(windows)]
+        let ble_rollback = if current == DeviceMode::Ble {
+            self.ble_rollback_device()
+        } else {
+            None
+        };
 
         if current == mode {
-            // 同模式重入：Passport 允许重试启动（端口占用释放后的常见恢复路径）。
+            // 同模式重入：允许重试启动（端口占用释放后的常见恢复路径）。
             #[cfg(windows)]
-            if mode == DeviceMode::Passport {
-                self.passport.start()?;
+            match mode {
+                DeviceMode::Passport => self.passport.start()?,
+                DeviceMode::WirelessBridge => self.wireless_bridge.start()?,
+                DeviceMode::Ble => {}
             }
             #[cfg(not(windows))]
-            if mode == DeviceMode::Passport {
+            if mode != DeviceMode::Ble {
                 return Err(PlatformError::UnsupportedPlatform);
             }
             return Ok(());
         }
 
         #[cfg(not(windows))]
-        if mode == DeviceMode::Passport {
+        if mode != DeviceMode::Ble {
             return Err(PlatformError::UnsupportedPlatform);
         }
 
-        // 1) 停当前：Passport 停止会释放按住键并中断音频会话；BLE 走正常断开。
+        // 1) 停当前：Passport/Bridge 停止会释放按住键并中断本代际音频；BLE 走正常断开。
         #[cfg(windows)]
         match current {
             DeviceMode::Passport => self.passport.stop()?,
+            DeviceMode::WirelessBridge => {
+                self.wireless_bridge.stop()?;
+                self.leave_bridge_side_effects();
+            }
             DeviceMode::Ble => {
                 let _ = self.disconnect_remote();
             }
         }
 
-        // 2) 起目标：失败即返回，模式保持原值。
+        // 2) 起目标：失败即返回，模式保持原值；若原模式有 Runtime，尝试回滚启动。
         #[cfg(windows)]
         if mode == DeviceMode::Passport {
-            self.passport.start()?;
+            if let Err(error) = self.passport.start() {
+                self.rollback_current_mode(current, ble_rollback);
+                return Err(error);
+            }
+        }
+        #[cfg(windows)]
+        if mode == DeviceMode::WirelessBridge {
+            // 旧 Windows BLE HID 链路与 Bridge 无线输入不能同时出键：
+            // 进入 Bridge 前暂停 Raw Input 并关闭 RC003 helper 目标集，
+            // 离开时按进入前的状态恢复。暂停失败不得继续启动 Bridge。
+            if let Err(error) = self.enter_bridge_side_effects() {
+                self.leave_bridge_side_effects();
+                self.rollback_current_mode(current, ble_rollback);
+                return Err(error);
+            }
+            if let Err(error) = self.wireless_bridge.start() {
+                self.leave_bridge_side_effects();
+                self.rollback_current_mode(current, ble_rollback);
+                return Err(error);
+            }
         }
 
         *lock(&self.device_mode) = mode;
@@ -1130,6 +1268,133 @@ impl WindowsPlatform {
             device_mode_token(mode)
         ));
         Ok(())
+    }
+
+    /// Bridge 模式期间暂停 Raw Input，防止 Windows 侧旧 BLE HID 链路重复出键。
+    #[cfg(windows)]
+    fn pause_raw_input_for_bridge(&self) -> Result<(), PlatformError> {
+        if self.bridge_raw_input_paused.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let phase = self.raw_input_snapshot().phase;
+        let running = matches!(
+            phase,
+            RawInputPhase::Ready | RawInputPhase::Starting | RawInputPhase::Awaiting
+        );
+        if !running {
+            self.bridge_raw_input_paused.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        if let Err(error) = self.stop_raw_input() {
+            self.bridge_raw_input_paused.store(false, Ordering::SeqCst);
+            gatt_note(format!(
+                "device_mode action=bridge_raw_input_pause result=failed reason={error}"
+            ));
+            return Err(PlatformError::RawInput(format!(
+                "进入 Wireless Bridge 前停止 Raw Input 失败：{error}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 离开 Bridge 模式时只恢复进入前确实在运行的 Raw Input。
+    #[cfg(windows)]
+    fn resume_raw_input_after_bridge(&self) {
+        if self.bridge_raw_input_paused.swap(false, Ordering::SeqCst) {
+            // Bypass the public guard: mode is still WirelessBridge until the
+            // switch commits, but we are intentionally leaving Bridge.
+            if let Err(error) = self.raw_input.start() {
+                gatt_note(format!(
+                    "device_mode action=bridge_raw_input_resume result=failed reason={error}"
+                ));
+            }
+        }
+    }
+
+    /// 进入 Bridge 的完整旁路：Raw Input + RC003 helper 目标集。
+    /// 任一暂停失败都返回 Err，调用方不得继续启动 Bridge。
+    #[cfg(windows)]
+    fn enter_bridge_side_effects(&self) -> Result<(), PlatformError> {
+        self.pause_raw_input_for_bridge()?;
+        let saved = self.enhanced_capture_enabled.load(Ordering::Relaxed);
+        *lock(&self.bridge_enhanced_capture_saved) = Some(saved);
+        // 无论用户偏好如何都清一次目标集，防止旧助手会话残留的 targets 继续送边沿。
+        apply_enhanced_capture_state(
+            &self.enhanced_capture_enabled,
+            &self.button_mapping,
+            &self.rc003_bridge,
+            false,
+        );
+        Ok(())
+    }
+
+    /// 离开 Bridge：恢复 Raw Input 与用户原来的增强捕获开关。
+    #[cfg(windows)]
+    fn leave_bridge_side_effects(&self) {
+        self.resume_raw_input_after_bridge();
+        if let Some(saved) = lock(&self.bridge_enhanced_capture_saved).take() {
+            apply_enhanced_capture_state(
+                &self.enhanced_capture_enabled,
+                &self.button_mapping,
+                &self.rc003_bridge,
+                saved,
+            );
+        }
+    }
+
+    /// Ble→Bridge 启动失败时回到切换前的连接；只对确实处于连接中的 BLE 会话回滚。
+    #[cfg(windows)]
+    fn ble_rollback_device(&self) -> Option<String> {
+        if matches!(
+            self.connection_snapshot().phase,
+            ConnectionPhase::Idle | ConnectionPhase::Disconnected | ConnectionPhase::Failed
+        ) {
+            return None;
+        }
+        lock(&self.last_ble_device_id).clone()
+    }
+
+    /// 目标启动失败后尝试把原模式 Runtime 拉回来；失败只记日志，不覆盖原始错误。
+    #[cfg(windows)]
+    fn rollback_current_mode(&self, current: DeviceMode, ble_device: Option<String>) {
+        match current {
+            DeviceMode::Ble => {
+                if let Some(device_id) = ble_device {
+                    if let Err(error) = self.connect_remote(device_id) {
+                        gatt_note(format!(
+                            "device_mode action=rollback mode=ble result=failed reason={error}"
+                        ));
+                    }
+                }
+            }
+            DeviceMode::Passport => {
+                if let Err(error) = self.passport.start() {
+                    gatt_note(format!(
+                        "device_mode action=rollback mode=passport result=failed reason={error}"
+                    ));
+                }
+            }
+            DeviceMode::WirelessBridge => {
+                if let Err(error) = self.enter_bridge_side_effects() {
+                    gatt_note(format!(
+                        "device_mode action=rollback mode=wireless_bridge result=failed stage=side_effects reason={error}"
+                    ));
+                    return;
+                }
+                if let Err(error) = self.wireless_bridge.start() {
+                    self.leave_bridge_side_effects();
+                    gatt_note(format!(
+                        "device_mode action=rollback mode=wireless_bridge result=failed reason={error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Wireless Bridge 通道状态（连接页展示）。
+    #[cfg(windows)]
+    pub fn wireless_bridge_snapshot(&self) -> wireless_bridge::WirelessBridgeSnapshot {
+        self.wireless_bridge.snapshot()
     }
 
     /// Passport 通道状态（P2 起由连接页展示）。
@@ -1148,6 +1413,35 @@ impl WindowsPlatform {
     #[cfg(windows)]
     pub fn stop_passport(&self) -> Result<(), PlatformError> {
         self.passport.stop()
+    }
+
+    /// 独立停止 Wireless Bridge 运行时（幂等，会释放按住键并尽力发送 SESSION_RELEASE）。
+    #[cfg(windows)]
+    pub fn stop_wireless_bridge(&self) -> Result<(), PlatformError> {
+        self.wireless_bridge.stop()
+    }
+
+    /// Sets the persistent PC identity used in HOST_GRANT (paired-host allow-list).
+    #[cfg(windows)]
+    pub fn set_wireless_bridge_host_id(&self, host_id: u64) {
+        self.wireless_bridge.set_host_id(host_id);
+    }
+
+    /// 配置 SABR v1.1 认证：`psk = None` 且开发开关关闭时 fail closed。
+    /// 运行中调用会清空重放窗口并结束当前会话（PSK 轮换）。
+    #[cfg(windows)]
+    pub fn set_wireless_bridge_auth(
+        &self,
+        psk: Option<[u8; sayall_core::wireless_bridge::PSK_BYTES]>,
+        allow_unauthenticated: bool,
+    ) -> Result<(), PlatformError> {
+        self.wireless_bridge.set_auth(psk, allow_unauthenticated)
+    }
+
+    /// 认证配置文件损坏时的 fail-closed 原因（不含密钥）。
+    #[cfg(windows)]
+    pub fn set_wireless_bridge_auth_error(&self, error: Option<String>) {
+        self.wireless_bridge.set_auth_error(error);
     }
 
     /// 更新「按住说话快捷键」，并联动语音键报告层合成配置（2026-09-29 产品化：
@@ -1371,6 +1665,7 @@ impl WindowsPlatform {
                 button_mapping,
                 device_mode: self.device_mode(),
                 passport: self.passport.snapshot(),
+                wireless_bridge: self.wireless_bridge.snapshot(),
                 device_mode_error: self.device_mode_error(),
             }
         }
@@ -1395,6 +1690,7 @@ impl WindowsPlatform {
                 button_mapping: self.button_mapping_snapshot(),
                 device_mode: self.device_mode(),
                 passport: sayall_core::passport::PassportSnapshot::default(),
+                wireless_bridge: sayall_core::wireless_bridge::WirelessBridgeSnapshot::default(),
                 device_mode_error: None,
             }
         }
@@ -1460,12 +1756,25 @@ impl WindowsPlatform {
     /// 按键全部无响应"。
     pub fn set_enhanced_capture_enabled(&self, enabled: bool) {
         #[cfg(windows)]
-        apply_enhanced_capture_state(
-            &self.enhanced_capture_enabled,
-            &self.button_mapping,
-            &self.rc003_bridge,
-            enabled,
-        );
+        {
+            if self.device_mode() == DeviceMode::WirelessBridge {
+                // Bridge 期间不启用 RC003 helper 目标集；记住用户偏好，离开时恢复。
+                *lock(&self.bridge_enhanced_capture_saved) = Some(enabled);
+                apply_enhanced_capture_state(
+                    &self.enhanced_capture_enabled,
+                    &self.button_mapping,
+                    &self.rc003_bridge,
+                    false,
+                );
+                return;
+            }
+            apply_enhanced_capture_state(
+                &self.enhanced_capture_enabled,
+                &self.button_mapping,
+                &self.rc003_bridge,
+                enabled,
+            );
+        }
         #[cfg(not(windows))]
         let _ = enabled;
     }
@@ -1575,12 +1884,11 @@ impl WindowsPlatform {
     pub fn connect_remote(&self, device_id: String) -> Result<ConnectionSnapshot, PlatformError> {
         #[cfg(windows)]
         {
-            // 两种模式互斥：Passport 模式下不允许建立 BLE 会话，避免两条链路
+            // 设备模式互斥：非 BLE 模式下不允许建立 BLE 会话，避免两条链路
             // 同时占用同一个 `AudioRuntime` 并互相顶掉 generation。
             if self.device_mode() != DeviceMode::Ble {
                 return Err(PlatformError::WindowsApi(
-                    "当前是 FoloToy AI Passport 模式，请先切换回蓝牙设备模式再连接遥控器"
-                        .to_owned(),
+                    "当前不是蓝牙遥控器模式，请先切换回蓝牙设备模式再连接遥控器".to_owned(),
                 ));
             }
             // 用户在应用里选/换遥控器的**那一刻**就发布「正在用的那支」的地址
@@ -1591,6 +1899,7 @@ impl WindowsPlatform {
             // `remote.listener_not_ready`）。
             // 目标刚变：立刻叫醒助手的 watchdog（`R` 行），不必等它自己的 2 秒轮询——
             // 换机后"按下就赶不上"的窗口由此从秒级压到毫秒级（2026-10-13 现场）。
+            *lock(&self.last_ble_device_id) = Some(device_id.clone());
             let address = crate::bluetooth_address_from_device_id(&device_id);
             crate::remote_target::set(address);
             if address.is_some() {
@@ -1631,6 +1940,7 @@ impl WindowsPlatform {
             // 不等会话 Ready，Raw Input 就能在"两支同型号同时在位"时绑对那一支。
             // 目标刚变：立刻叫醒助手的 watchdog（`R` 行），不必等它自己的 2 秒轮询——
             // 换机后"按下就赶不上"的窗口由此从秒级压到毫秒级（2026-10-13 现场）。
+            *lock(&self.last_ble_device_id) = Some(device_id.clone());
             let address = crate::bluetooth_address_from_device_id(&device_id);
             crate::remote_target::set(address);
             if address.is_some() {
@@ -1728,6 +2038,13 @@ impl WindowsPlatform {
     pub fn start_raw_input(&self) -> Result<RawInputSnapshot, PlatformError> {
         #[cfg(windows)]
         {
+            // Bridge 模式下 Raw Input 必须保持暂停，否则旧 Windows BLE HID 链路
+            // 会与无线 KEY_EVENT 同时出键。模式切换内部用 raw_input.start() 恢复。
+            if self.device_mode() == DeviceMode::WirelessBridge {
+                return Err(PlatformError::RawInput(
+                    "Wireless Bridge 模式下 Raw Input 保持暂停".to_owned(),
+                ));
+            }
             self.raw_input.start()
         }
 
@@ -1782,6 +2099,7 @@ fn device_mode_token(mode: DeviceMode) -> &'static str {
     match mode {
         DeviceMode::Ble => "ble",
         DeviceMode::Passport => "passport",
+        DeviceMode::WirelessBridge => "wireless_bridge",
     }
 }
 
@@ -1953,6 +2271,8 @@ pub enum PlatformError {
     BleCleanup(String),
     #[error("Raw Input failed: {0}")]
     RawInput(String),
+    #[error("Wireless Bridge failed: {0}")]
+    WirelessBridge(String),
     #[error("SendInput failed: {0}")]
     SendInput(String),
 }

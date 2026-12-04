@@ -350,6 +350,14 @@ mod windows_impl {
     /// 遥控器在线状态（BLE 连接相位推导，ble.rs 在相位提交点同步）。
     /// 常驻抑制键仅在线时接管；离线恢复物理键盘原生透传（不劫持）。
     static REMOTE_CONNECTED: AtomicBool = AtomicBool::new(false);
+    /// Wireless Bridge 授权设备在线（SABR `authorized`，wireless_bridge/net.rs 同步）。
+    ///
+    /// 与 `REMOTE_CONNECTED` 取 OR：Bridge 模式下 PC 的 BLE 相位通常是 Idle，
+    /// 但同一支遥控器的 HID 仍可能直达 Windows。若只按 BLE 相位判断，Bridge
+    /// 的映射注入与 HID 原生键会各执行一次。Bridge 在线时同样武装常驻抑制，
+    /// 让 HID 孪生边沿走门控/映射引擎（与 UDP KeyEvent 并集去重）；Bridge
+    /// 掉线后本标志回落，HID 路径仍可独立工作（降级不关闭任何一个来源）。
+    static BRIDGE_CONNECTED: AtomicBool = AtomicBool::new(false);
     /// 语音键报告层合成生效门禁（2026-09-29）：rc003_bridge 在「助手已连接
     /// 且 S 行（合成目标）写出成功」时置位，连接收尾/桥 Drop 时回落。
     /// ble.rs 据此停用 SendInput 注入路径（防止同一语音会话双写互扰，
@@ -479,9 +487,18 @@ mod windows_impl {
         mask != 0 && (mask >> button.ordinal()) & 1 == 1
     }
 
-    /// 遥控器在线（BLE 连接相位推导，ble.rs 同步）。
+    /// 遥控器在线（BLE 连接相位或 Wireless Bridge 授权状态）。
     fn remote_connected() -> bool {
-        REMOTE_CONNECTED.load(Ordering::Relaxed)
+        gate_remote_online(
+            REMOTE_CONNECTED.load(Ordering::Relaxed),
+            BRIDGE_CONNECTED.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 两来源取 OR 的纯判定：任一来源在线即视为遥控器在线。
+    /// 保留两个独立标志是为了模式切换/单源降级互不干扰。
+    pub(super) fn gate_remote_online(ble_online: bool, bridge_online: bool) -> bool {
+        ble_online || bridge_online
     }
 
     /// VK → 「非 Shift 修饰键」位（见 `HELD_HOTKEY_MODS`）。
@@ -1012,6 +1029,12 @@ mod windows_impl {
         REMOTE_CONNECTED.store(connected, Ordering::Relaxed);
     }
 
+    /// 同步 Wireless Bridge 授权设备在线状态（wireless_bridge 的 authorized）。
+    /// 与 BLE 在线状态取 OR；Bridge 停止/断连时回落，不影响 BLE 来源。
+    pub fn set_bridge_connected(connected: bool) {
+        BRIDGE_CONNECTED.store(connected, Ordering::Relaxed);
+    }
+
     /// Raw Input 监听器起止：监听器停止时门控不吞任何键（无归因来源）。
     pub fn set_listener_active(active: bool) {
         LISTENER_ACTIVE.store(active, Ordering::Relaxed);
@@ -1241,10 +1264,11 @@ pub use windows_impl::{
     arm_button, begin_key_observation, capture_diagnostics_summary, configure, decide,
     end_key_observation, enhanced_owned_mask, injected_echo_since, injected_event_count,
     is_gate_thread_alive, leaked_down_count, listener_active, observed_keys, observed_last_vk,
-    persistent_swallow_total, phrase_panel_mask, set_edge_sink, set_enhanced_owned_mask,
-    set_listener_active, set_persistent_mask, set_phrase_panel_mask, set_remote_connected,
-    set_shortcut_capture_active, set_shortcut_capture_sink, set_voice_synth_active,
-    swallowed_edge_count, voice_synth_active, KeyGate, HOLD_LEAKED, HOLD_NONE, HOLD_SWALLOWED_ALL,
+    persistent_swallow_total, phrase_panel_mask, set_bridge_connected, set_edge_sink,
+    set_enhanced_owned_mask, set_listener_active, set_persistent_mask, set_phrase_panel_mask,
+    set_remote_connected, set_shortcut_capture_active, set_shortcut_capture_sink,
+    set_voice_synth_active, swallowed_edge_count, voice_synth_active, KeyGate, HOLD_LEAKED,
+    HOLD_NONE, HOLD_SWALLOWED_ALL,
 };
 
 /// 宿主消息路径（key_host 读线程调用；仅 crate 内可见）。
@@ -1284,6 +1308,7 @@ mod fallback {
         0
     }
     pub fn set_remote_connected(_connected: bool) {}
+    pub fn set_bridge_connected(_connected: bool) {}
     pub fn set_listener_active(_active: bool) {}
     pub fn arm_button(_button: RemoteButton, _grace_ms: u64) {}
     pub fn set_edge_sink(_sink: std::sync::Arc<dyn Fn(ButtonEdge) + Send + Sync>) {}
@@ -1505,6 +1530,17 @@ mod tests {
         assert!(!decide(
             0xC0, 0x35, false, true, true, false, HOLD_NONE, true
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bridge_online_counts_as_remote_online_without_ble() {
+        // 双输入抑制：Bridge 授权在线（UDP）与 BLE 在线取 OR。Bridge 模式下
+        // PC 的 BLE 相位通常是 Idle；若只看 BLE，HID 原生键与 UDP 映射会双执行。
+        assert!(windows_impl::gate_remote_online(true, false));
+        assert!(windows_impl::gate_remote_online(false, true));
+        assert!(windows_impl::gate_remote_online(true, true));
+        assert!(!windows_impl::gate_remote_online(false, false));
     }
 
     #[cfg(windows)]

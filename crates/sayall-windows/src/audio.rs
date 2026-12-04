@@ -259,6 +259,16 @@ impl AudioRuntime {
         self.request(REQUEST_TIMEOUT, |reply| AudioMessage::Interrupt { reply })
     }
 
+    /// 仅当 `generation` 仍是当前会话时中断；过期会话的迟到清理不会顶掉新会话。
+    pub fn interrupt_session_if_generation(
+        &self,
+        generation: u64,
+    ) -> Result<AudioSnapshot, PlatformError> {
+        self.request(REQUEST_TIMEOUT, |reply| {
+            AudioMessage::InterruptIfGeneration { generation, reply }
+        })
+    }
+
     fn request<T>(
         &self,
         timeout: Duration,
@@ -312,6 +322,12 @@ enum AudioMessage {
         reply: Sender<Result<AudioSnapshot, PlatformError>>,
     },
     Interrupt {
+        reply: Sender<Result<AudioSnapshot, PlatformError>>,
+    },
+    /// 只在当前 generation 仍匹配时中断；用于多个 Wi-Fi 来源（Passport /
+    /// Wireless Bridge）共享唯一 AudioRuntime 时，旧会话不得打断新会话。
+    InterruptIfGeneration {
+        generation: u64,
         reply: Sender<Result<AudioSnapshot, PlatformError>>,
     },
     Shutdown,
@@ -550,6 +566,56 @@ fn worker_loop(receiver: Receiver<AudioMessage>, state: Arc<Mutex<AudioSnapshot>
                         ),
                         Err(error) => format!(
                             "audio_session generation={generation} action=interrupt phase=completed terminal_result=failed error_domain=audio error_code={} reason=reset_failed retryable=true elapsed_ms={}",
+                            audio_error_code(error),
+                            started.elapsed().as_millis()
+                        ),
+                    });
+                    let _ = reply.send(result);
+                }
+                AudioMessage::InterruptIfGeneration { generation, reply } => {
+                    let current = {
+                        let snapshot = lock(&state);
+                        snapshot.generation
+                    };
+                    if current != generation {
+                        crate::ble::gatt_note(format!(
+                            "audio_session generation={generation} action=interrupt_if_generation phase=completed terminal_result=skipped current_generation={current}"
+                        ));
+                        let _ = reply.send(Ok(lock(&state).clone()));
+                        continue;
+                    }
+                    let (submitted_samples, started) = {
+                        let snapshot = lock(&state);
+                        (snapshot.submitted_samples, Instant::now())
+                    };
+                    crate::ble::gatt_note(format!(
+                        "audio_session generation={generation} action=interrupt_if_generation phase=requested queued_samples={} submitted_samples={}",
+                        queue.len(),
+                        submitted_samples
+                    ));
+                    if let Some((_, pending_reply)) = pending_drain.take() {
+                        let _ = pending_reply.send(Err(PlatformError::AudioSessionInterrupted));
+                    }
+                    let result = interrupt(&mut sink, &mut queue, &state);
+                    if let Err(error) = &result {
+                        if is_audio_pipeline_failure(error) {
+                            fail_audio(
+                                &mut sink,
+                                &mut queue,
+                                &state,
+                                error.clone(),
+                                &mut pending_drain,
+                            );
+                        }
+                    }
+                    crate::ble::gatt_note(match &result {
+                        Ok(snapshot) => format!(
+                            "audio_session generation={generation} action=interrupt_if_generation phase=completed terminal_result=passed next_phase={} elapsed_ms={}",
+                            audio_phase_name(snapshot.phase),
+                            started.elapsed().as_millis()
+                        ),
+                        Err(error) => format!(
+                            "audio_session generation={generation} action=interrupt_if_generation phase=completed terminal_result=failed error_domain=audio error_code={} reason=reset_failed retryable=true elapsed_ms={}",
                             audio_error_code(error),
                             started.elapsed().as_millis()
                         ),

@@ -2000,11 +2000,19 @@ fn invalidate_connection(
     }
     pipeline.interrupt();
     *pipeline = AtvvVoicePipeline::default();
+    // 回滚/断连后不能再把旧地址当成"正在用的遥控器"：Raw Input 绑定与
+    // 助手选宿主若继续指向半初始化/已断开的会话，重连会被错误过滤。
+    clear_remote_target_after_rollback();
     if cleanup_errors.is_empty() {
         Ok(())
     } else {
         Err(PlatformError::BleCleanup(cleanup_errors.join("；")))
     }
+}
+
+/// 回滚时清除已发布的遥控器地址（单一动作，便于直接测试生命周期不变量）。
+fn clear_remote_target_after_rollback() {
+    crate::remote_target::set(None);
 }
 
 /// 清理旧会话失败时的处理（2026-09-05 修正：旧实现直接清空首选设备并
@@ -3106,6 +3114,8 @@ struct PendingBleConnection {
     connection_token: Option<i64>,
     params_token: Option<i64>,
     params_request: Option<BluetoothLEPreferredConnectionParametersRequest>,
+    /// 回滚只执行一次：重复失败/重复 Drop 不得再次调用 WinRT 取消订阅。
+    cleaned: bool,
 }
 
 impl PendingBleConnection {
@@ -3123,6 +3133,7 @@ impl PendingBleConnection {
             connection_token: None,
             params_token: None,
             params_request: None,
+            cleaned: false,
         }
     }
 
@@ -3196,31 +3207,38 @@ impl PendingBleConnection {
     }
 
     fn cleanup(&mut self) {
-        if self.device.is_none() {
+        if self.cleaned {
             return;
         }
+        self.cleaned = true;
 
         let mut attempted = 0u32;
         let mut failures = 0u32;
-        if let (Some(audio), Some(token)) = (self.audio.as_ref(), self.audio_token.take()) {
+        // 先把所有 token take 出来：即使对应的 WinRT 对象已经先一步消失，
+        // 也不能把"半初始化"的 token 留在 Pending 里（回滚必须幂等且完整）。
+        let audio_token = self.audio_token.take();
+        let control_token = self.control_token.take();
+        let connection_token = self.connection_token.take();
+        let params_token = self.params_token.take();
+        if let (Some(audio), Some(token)) = (self.audio.as_ref(), audio_token) {
             attempted += 1;
             if audio.RemoveValueChanged(token).is_err() {
                 failures += 1;
             }
         }
-        if let (Some(control), Some(token)) = (self.control.as_ref(), self.control_token.take()) {
+        if let (Some(control), Some(token)) = (self.control.as_ref(), control_token) {
             attempted += 1;
             if control.RemoveValueChanged(token).is_err() {
                 failures += 1;
             }
         }
-        if let (Some(device), Some(token)) = (self.device.as_ref(), self.connection_token.take()) {
+        if let (Some(device), Some(token)) = (self.device.as_ref(), connection_token) {
             attempted += 1;
             if device.RemoveConnectionStatusChanged(token).is_err() {
                 failures += 1;
             }
         }
-        if let (Some(device), Some(token)) = (self.device.as_ref(), self.params_token.take()) {
+        if let (Some(device), Some(token)) = (self.device.as_ref(), params_token) {
             attempted += 1;
             match device.RemoveConnectionParametersChanged(token) {
                 Ok(()) => gatt_note(format!(
@@ -5544,5 +5562,35 @@ mod tests {
         assert!(!no_session.contains("reason=stale_callback"));
         let active = connection_params_event_note(7, 7, true, observation);
         assert!(active.contains("reason=not_connected"));
+    }
+
+    #[test]
+    fn pending_connection_cleanup_consumes_all_tokens_and_is_idempotent() {
+        // 回滚不变量：即使 WinRT 对象已先一步消失（device=None），已拿到的
+        // 订阅 token 也必须全部 take，不能把半初始化状态留给下一次重连。
+        let mut pending = PendingBleConnection {
+            address: 0,
+            connection_generation: 7,
+            device: None,
+            service: None,
+            transmit: None,
+            audio: None,
+            control: None,
+            audio_token: Some(11),
+            control_token: Some(12),
+            connection_token: Some(13),
+            params_token: Some(14),
+            params_request: None,
+            cleaned: false,
+        };
+        pending.cleanup();
+        assert!(pending.audio_token.is_none());
+        assert!(pending.control_token.is_none());
+        assert!(pending.connection_token.is_none());
+        assert!(pending.params_token.is_none());
+        assert!(pending.cleaned);
+        // 重复回滚（Drop + 显式调用）不得再次进入 WinRT 取消订阅。
+        pending.cleanup();
+        assert!(pending.params_request.is_none());
     }
 }
