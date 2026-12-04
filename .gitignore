@@ -35,6 +35,11 @@ __pycache__/
 #   Testing/battery-ui-check.cjs           -> artifacts/remote-battery/
 artifacts/
 
+# G0 未决：RemoteMapper-ESP32 上游没有 LICENSE 文件。firmware/sayall-bridge 只是
+# 本地实验副本，在 artifacts/research/sayall-rc003-wireless-bridge-plan.md §4.2
+# 的授权/许可证决策完成前不得提交或合入产品。
+/firmware/sayall-bridge/
+
 # 文档流水线工作目录（一次性生成物）
 output/
 

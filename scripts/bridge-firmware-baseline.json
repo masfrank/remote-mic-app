@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 2,
+  "name": "SayAll Bridge G1 delivery baseline (local anchor)",
+  "sha256": "e4d5ff60c5215e8658eeb543a3d89a1fbb19ac6860758d8a4db257cb1d425f42",
+  "sizeBytes": 1396192,
+  "normalizedSha256": "0f3673e5485af28e08b2a56d057bcbbb8f0e1f468e6534bfd2738743827714b0",
+  "normalizedMaskRanges": [
+    { "start": 176, "end": 196 },
+    { "start": 198, "end": 207 },
+    { "start": 1396159, "end": 1396191 }
+  ],
+  "recordedAt": "2026-11-09",
+  "provenance": {
+    "kind": "local-double-entry-anchor",
+    "status": "external-attestation-required",
+    "statement": "This file is a local hash anchor, not external G1 delivery proof. The verifier requires -ProvenancePath pointing to an attestation outside this repository before any baseline/build-equivalence PASS.",
+    "evidence": [
+      "Local measurements only: the verifier and artifacts/firmware/sayall-bridge/firmware.bin both yield the sha256/size above; this is not independent provenance.",
+      "artifacts/research/sayall-bridge-g2-hardware-report.md:31/:43 and artifacts/research/sayall-bridge-g2.5-report.md:43-45 are local measurements, not a release asset, signature, or delivery manifest.",
+      "normalizedSha256 zeroes the 64-byte ELF app-SHA/image-checksum region identified in G25-FW-10; it is a content-equivalence anchor for fresh builds, not a full-file delivery hash."
+    ]
+  }
+}
