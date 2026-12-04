@@ -11,6 +11,31 @@
 后续（按需）：把 Passport 三个实体键接入按键映射——上键按住说话已支持；
 下键=回车、长按确定键=退出语音输入，需要先确认固件是否为后两者发送事件。
 
+## RC003 无线桥接（阶段 B，2026-11-05）
+
+- [x] 主机端 SABR v1 接收（UDP 33334、HOST_CLAIM/GRANT、序号、身份校验、断线清理）。
+- [x] `BridgeVoiceSession` 复用唯一 `AudioRuntime`，generation/owner + `interrupt_session_if_generation`；VOICE_END 先释放热键再有界 finish。
+- [x] 按键输入适配层：`BridgeKey → RemoteButton`，只释放本来源按下的键，不发 `DeviceRemoved`。
+- [x] `DeviceMode::WirelessBridge`、schema 9、切换失败不写回、连接页第三模式与 IPC 契约。
+- [x] 自动化：`cargo test -p sayall-windows --lib` 514、`--test ipc_contract` 1、`--test device_mode` 8、`cargo test -p sayall-core --lib` 131、`pnpm test` 569、`pnpm build` 通过。
+- [ ] 真机联合验收（RC003 + 桥接器 + Windows 接收端；冷态首用、连续会话、断连/睡眠恢复）。
+- [ ] 固件 G0 许可证/上游授权决策（`artifacts/research/sayall-rc003-wireless-bridge-plan.md` §4.2）。**G0 未决期间 `firmware/sayall-bridge/` 仅作本地实验副本，父仓库 `.gitignore` 已排除；不得随 G2.5 提交/合入或作为交付物。**
+  - 2026-11-09 复核：实际构建工作树含未跟踪的 SABR v1 源码（`src/net/sabr.c`、`sabr_auth.c`、`udp_audio_stream.cpp`、`src/wifi/wifi_profiles.c` 等）及 16 个已修改跟踪文件（`git -C artifacts/firmware/sayall-bridge status --short` 共 30 项）；干净参考克隆 `artifacts/research/repos/remotemapper-esp32` 在 `c19867d` 且不含这些文件。G0 许可分析必须覆盖实际构建代码，不能只看上游快照；来源与备份边界见 `ATTRIBUTION.md` 的 RC003 条目。
+
+## RC003 无线桥接（阶段 C，2026-11-05）
+
+- [x] 固件多 Wi-Fi profile：NVS `profiles`（最多 5，schema 2，旧 `ssid/pass` 一次性迁移）、24h 成功优先 + 优先级排序、每 profile 8s×2 次、全部失败回配置 AP、会话期间不切换。
+- [x] 发现：未绑定与已绑定都周期性广播 `HOST_CLAIM`；PC 从 claim 源地址学习设备，不依赖固定 IP。
+- [x] 主机授权：物理 BOOT 键或 CLI `bridge pair` 打开 120s 配对窗口；首个有效 HOST_GRANT 的 host_id 写入 NVS 授权列表；单一 active host；租约 3×TTL 过期后释放；PC host_id 持久化到 `AppSettings.wireless_bridge_host_id`。
+- [x] 安全：HOST_CLAIM 64 位 nonce ↔ HOST_GRANT nonce_echo；授权 host_id 列表；来源 IP 校验；会话序号窗口与 tombstone 重放保护。
+- [x] **重放/重建加固（2026-11-08）**：claim nonce 记忆（独立于序号窗口 reset，逐字节重放拒绝且不改绑定）；仅凭 claim 的绑定是候选，设备用当前 `lease_epoch` 心跳/租约证实后才锁定源地址（未证实时真机可从其它地址接管）；设备重新授权（lease 过期/auth reload）推进 `boot_epoch` 并立即重新广播 claim，消除同 `boot_epoch` 的 bootstrap 拒绝循环。单测覆盖两条路径；真机复测 deferred。
+- [x] **v1.1 认证（2026-11-06）**：`AUTH_TAG_PRESENT` + 16 B HMAC-SHA256 左截断 tag（32 B PSK，tag 不计入 payload_length）；Rust `hmac`/`sha2` 与固件 mbedTLS 共用黄金向量；验签在计包/重放窗口/业务分发之前；PSK 轮换清空窗口并结束会话；无 PSK 且开发开关关闭时两端 fail closed。
+- [x] PSK 存储：固件 NVS `bridge_conf/psk`（`/api/nvs` 整键脱敏、导入拒写；仅 SoftAP `/api/bridge/auth` 可设置），PC 独立 `wireless-bridge-auth.json`（不进 settings.json/快照/IPC）。
+- [x] 固件 v1.1 发送/接收：`send_packet` 统一追 tag、HOST_GRANT 验签、`sabr_parse` 精确 `32+payload_length+16` 长度判定。
+- [ ] 真机：两端输入同一 PSK 后黄金 tag 一致、轮换后旧 key 全拒、开发模式开关、RC003 实时会话（deferred，需 PlatformIO/ESP32 工具链与真实硬件）。
+- [x] 统计：`lostPackets` / `lateAudio` / `outOfOrder` / `keyEvents` / `badPackets` 进入 `WirelessBridgeSnapshot` 与连接页诊断条。
+- [x] 自动化：Wi-Fi profile 选择 gcc 测试；host bridge 单测；`pnpm test`/`pnpm build`。
+- [ ] 真机：BOOT 配对窗口、PC 重启后免配对、两台已授权 PC 轮换（单一 active）、多 AP 自动重连、AP 隔离/VLAN 广播发现、睡眠/断连恢复。
 
 ## 语音识别"能出字但对不上"的定位链（2026-10-27 用户报障，已定位为配置问题）
 

@@ -444,3 +444,11 @@
 - 仅复用公开协议常量与报文格式，未复制其 Python/C 实现；解码使用本仓库 `sayall-core::ImaAdpcmDecoder`（`NibbleOrder::LowFirst` + 块头重置）。
 - 探针 `crates/sayall-windows/examples/passport_probe.rs` 不进入产品路径，只用于 P0 可行性验证；与参考实现的逐块 bit-exact 比对方法与结论见该文件头注释。
 - P1 运行时（`crates/sayall-core/src/passport`、`crates/sayall-windows/src/passport`）同样只实现上述公开协议常量与块格式，未移植其 Python/C 逻辑；会话、音频与按键全部复用本仓库既有实现。
+
+## RC003 无线桥接固件来源与许可（RemoteMapper-ESP32，2026-11-09 复核）
+
+- **上游**：`https://github.com/cuicui-V5/RemoteMapper-ESP32`，快照 commit `c19867dfb0333ceaa482678314a87622afe9fd76`（`c19867d`，提交时间 2026-10-20 22:41:56 +0800）。来源与许可明细同时记录在 `firmware/sayall-bridge/ATTRIBUTION.md`，但该目录被 `.gitignore` 的 `/firmware/sayall-bridge/` 规则排除，不能作为克隆仓库可见的唯一归属记录；本条为仓库跟踪的补充记录。
+- **复制范围**：本地构建副本 `firmware/sayall-bridge/` 复制了上游工作树的 `src/`、`include/`、`test/`、`docs/`、`platformio.ini`、`default_16MB.csv`、`.gitignore`；排除 `.git/`、`.pio/`、`build/`、`firmware.bin` 等元数据与构建产物。`firmware/sayall-bridge/` 没有自己的 `.git`，其内容来自 `artifacts/firmware/sayall-bridge/` 的浅克隆工作树（`.git/shallow` = `c19867d`）。
+- **实际构建代码与上游快照的差异**：实际构建工作树包含未提交的 SABR v1 无线桥接实现，例如未跟踪的 `src/net/sabr.c`、`src/net/sabr.h`、`src/net/sabr_auth.c`、`src/net/sabr_auth.h`、`src/net/udp_audio_stream.cpp`、`src/net/udp_audio_stream.h`、`src/wifi/wifi_profiles.c`、`src/wifi/wifi_profiles.h`、`docs/RC003-BRIDGE-PROTOCOL.md` 及 `test/native/test_sabr*.c` 等，另有 16 个已修改的跟踪文件；`git -C artifacts/firmware/sayall-bridge status --short` 共 30 项。干净参考克隆 `artifacts/research/repos/remotemapper-esp32` 在 `c19867d` 且工作树为空，**不包含** `src/net/sabr.c` 等 SABR 源码。因此 G0 许可分析若只覆盖干净快照，不能代表实际被构建/验收的代码；该差异必须纳入 G0 决策，详见 `artifacts/research/sayall-rc003-wireless-bridge-plan.md` §4.2 与 `TODO.md` 的 G0 条目。
+- **许可状态**：上游仓库没有 `LICENSE`/`LICENSE.md` 文件；上游 `README.md:12`、`README.md:188`、`DEVELOPMENT.md:551` 的 “MIT License” 链接指向不存在的 `./LICENSE`，不能据此推定已取得再分发授权。G0 未决期间本副本仅用于本地实验、构建与联调，不声称可自由分发、再许可或用于生产分发；不得提交、合入或随任何交付物分发。
+- **版本化与备份边界**：`artifacts/` 与 `/firmware/sayall-bridge/` 均被 `.gitignore` 排除，`git ls-files firmware artifacts` 为 0；`artifacts/firmware/sayall-bridge` 是 shallow 克隆且有 30 项本地修改。当前没有远程或版本化备份，误以为已备份会丢失 SABR 工作树。该风险在 G25-FW-07 中保持未关闭，需在 G0 许可决策后选择合规的版本化/异地备份位置。

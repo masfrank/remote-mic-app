@@ -68,9 +68,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcyRUY0RDUwOEQ1ODAyNDgKUldSSUFsaU5VRTN2Y3ZleWlGT3AzSHpNZk5ka09TZFZRUHRsci9BVXJacmU0QTljSElnd0RydTQK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVGNjg3QkMyN0Q4OUU3OUUKUldTZTU0bDl3bnRvNy9qYTR4WXdNdnlTeWsvTHE1OS92MDN4TWdkQ1lrYWlQZUdocnFrVFlBcGIK",
       "endpoints": [
-        "https://github.com/GetSayAll/remote-mic-app-windows/releases/latest/download/latest.json"
+        "https://github.com/masfrank/remote-mic-app/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
