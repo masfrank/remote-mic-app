@@ -1923,6 +1923,37 @@ fn ble_error_code(error: &PlatformError) -> &'static str {
     }
 }
 
+/// `ConnectionStatus` 的稳定日志 token（issue #104，2026-11-19）。
+///
+/// `gatt_status=1` 只说明对端不可达；要区分"Windows 自己认为链路还在，但 GATT
+/// 服务发现失败"与"链路根本不在"，必须在失败瞬间记录系统侧的链路状态。
+/// 读不到状态时写 `unknown`，不猜测。
+fn link_status_token(status: Option<BluetoothConnectionStatus>) -> &'static str {
+    match status {
+        Some(BluetoothConnectionStatus::Connected) => "connected",
+        Some(BluetoothConnectionStatus::Disconnected) => "disconnected",
+        _ => "unknown",
+    }
+}
+
+/// 连接阶段失败时的链路状态日志行。
+///
+/// 只含阶段、世代、尝试次数、链路状态与稳定错误码；不写设备地址、设备 ID、
+/// 设备名称或原始错误文本（LOGGING.md 隐私红线）。
+fn connect_link_state_note(
+    stage: &'static str,
+    connection_generation: u64,
+    attempt: u32,
+    status: Option<BluetoothConnectionStatus>,
+    error: &PlatformError,
+) -> String {
+    format!(
+        "ble_connect_link phase=failure stage={stage} connection_generation={connection_generation} attempt={attempt} link_status={} error_domain=bluetooth error_code={}",
+        link_status_token(status),
+        ble_error_code(error)
+    )
+}
+
 fn connect_stage<T>(
     reconnecting: bool,
     attempt: u32,
@@ -2469,6 +2500,9 @@ fn handle_control(
             let Some(capabilities) = pipeline.capabilities() else {
                 return;
             };
+            // 语音键开始：应用切换器（Alt+Tab）会话必须释放 Alt，否则按住说话
+            // 快捷键会带着按住的 Alt 进入输入法（对齐 Mac：语音开始取消切换器）。
+            crate::button_mapping::note_voice_session_started();
             // 个人中心统计：以 MIC_OPEN 请求作为语音键按下的可观测时刻。不能用
             // HID F5 代替——普通键盘 F5 也会被误计。
             usage.begin_voice_session(crate::foreground::foreground_application_name());
@@ -2496,6 +2530,8 @@ fn handle_control(
             session_id,
             generation,
         } => {
+            // 报告层语音路径可能不经过 MIC_OPEN：这里再发一次取消（幂等）。
+            crate::button_mapping::note_voice_session_started();
             // RC003 的报告层语音路径实测直接发 0x04 STREAM_START，不经过
             // MIC_OPEN；这里兜底开始统计。若 MIC_OPEN 已先记过，方法幂等。
             usage.ensure_voice_session_started(crate::foreground::foreground_application_name());
@@ -2626,9 +2662,14 @@ fn handle_control(
                         tool,
                         crate::ime::ImeSwitchScope::VoicePress,
                     ) {
-                        Ok(crate::ime::ImeActivation::Switched) => {
+                        Ok(
+                            crate::ime::ImeActivation::Switched
+                            | crate::ime::ImeActivation::SwitchedUnverified,
+                        ) => {
                             // 竞态标注（2026-10-03）：合成已先于切换发出，本按赶不上
                             // ——按设计为下一次按下生效；换工具来源已由"选中即对齐"覆盖。
+                            // SwitchedUnverified 也按“切过”处理：读回不可靠，不能据此
+                            // 判定没切；后续读回探针会给实际状态。
                             gatt_note(format!(
                                 "voice_hold action=switch_after_chord session={session_id} note=本按的合成早于切换完成，按下一次生效"
                             ));
@@ -3477,12 +3518,22 @@ impl BleSession {
             snapshot.remote_token = Some(crate::device_token(device_id));
             snapshot.last_error = None;
         }
-        pending.service = Some(connect_stage(
-            reconnecting,
-            reconnect_attempt,
-            "service_discovery",
-            || find_service(pending.device(), SERVICE_UUID),
-        )?);
+        let service_result =
+            connect_stage(reconnecting, reconnect_attempt, "service_discovery", || {
+                find_service(pending.device(), SERVICE_UUID)
+            });
+        if let Err(error) = &service_result {
+            // issue #104（2026-11-19）：失败瞬间记录 Windows 自己认为的链路状态。
+            // 这一步必须发生在 `?` 释放 `PendingBleConnection` 之前。
+            gatt_note(connect_link_state_note(
+                "service_discovery",
+                connection_generation,
+                reconnect_attempt,
+                pending.device().ConnectionStatus().ok(),
+                error,
+            ));
+        }
+        pending.service = Some(service_result?);
         pending.transmit = Some(connect_stage(
             reconnecting,
             reconnect_attempt,
@@ -3923,20 +3974,27 @@ static DIAGNOSTIC_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static DIAGNOSTIC_LOG_METADATA: OnceLock<DiagnosticLogMetadata> = OnceLock::new();
 
 /// 在任何功能组件启动前配置生产诊断日志。环境变量仍可覆盖路径，方便受控取证；
+/// 但落在产品根目录 `%LOCALAPPDATA%\SayAll`（而非其下的 `Logs`）的覆盖会归一到
+/// `Logs\<原文件名>`，避免历史测试变量把日志和「打开日志目录」带到上一层。
 /// 正式应用由宿主传入 LocalAppData 下的固定路径，日志内容绝不打印该路径。
 pub fn initialize_diagnostic_log(
     default_path: std::path::PathBuf,
     metadata: DiagnosticLogMetadata,
 ) -> bool {
-    let path = std::env::var_os("SAYALL_GATT_LOG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or(default_path);
+    let override_path = std::env::var_os("SAYALL_GATT_LOG").map(std::path::PathBuf::from);
+    let path = crate::diagnostic_log::resolve_log_path(default_path, override_path.clone());
     let parent_ready = path
         .parent()
         .map(|parent| std::fs::create_dir_all(parent).is_ok())
         .unwrap_or(false);
-    let _ = DIAGNOSTIC_LOG_PATH.set(path);
+    let _ = DIAGNOSTIC_LOG_PATH.set(path.clone());
     let _ = DIAGNOSTIC_LOG_METADATA.set(metadata);
+    if override_path
+        .as_ref()
+        .is_some_and(|original| original != &path)
+    {
+        gatt_note("diagnostic_log path_normalized reason=override_outside_logs".to_owned());
+    }
     parent_ready
         && diagnostic_log_path()
             .map(|path| crate::diagnostic_log::probe(&path))
@@ -4981,6 +5039,38 @@ mod tests {
             !text.contains("gatt_"),
             "raw_error 不应含内部错误码：{text}"
         );
+    }
+
+    #[test]
+    fn connect_failure_records_the_windows_link_state() {
+        // issue #104（2026-11-19）：`gatt_status=1` 只能说明对端不可达，无法区分
+        // "Windows 自己认为链路还在" 与 "链路根本不在"。失败瞬间的
+        // `ConnectionStatus` 必须落盘，且不得包含设备身份或错误原文。
+        let error = gatt_status_error(GattCommunicationStatus(1), "发现 ATVV 服务");
+        let note = connect_link_state_note(
+            "service_discovery",
+            67,
+            5,
+            Some(BluetoothConnectionStatus::Disconnected),
+            &error,
+        );
+        assert!(note.contains("phase=failure"), "{note}");
+        assert!(note.contains("stage=service_discovery"), "{note}");
+        assert!(note.contains("connection_generation=67"), "{note}");
+        assert!(note.contains("attempt=5"), "{note}");
+        assert!(note.contains("link_status=disconnected"), "{note}");
+        assert!(note.contains("error_code=gatt_unreachable"), "{note}");
+        assert!(!note.contains("发现 ATVV 服务"), "不得落 raw_error：{note}");
+
+        assert_eq!(
+            link_status_token(Some(BluetoothConnectionStatus::Connected)),
+            "connected"
+        );
+        assert_eq!(
+            link_status_token(Some(BluetoothConnectionStatus::Disconnected)),
+            "disconnected"
+        );
+        assert_eq!(link_status_token(None), "unknown");
     }
 
     #[test]
