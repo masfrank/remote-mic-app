@@ -6003,6 +6003,10 @@ pub fn run() {
             let usage_statistics_path = settings_path.with_file_name(usage::USAGE_FILE_NAME);
             // SABR v1.1 认证配置独立存放：不进入 settings.json 的导出/导入路径。
             let bridge_auth_path = settings_path.with_file_name(wireless_bridge_auth::FILE_NAME);
+            // 桥接宿主 ID 同样独立存放：启动阶段不写 settings.json（安装生命周期测试
+            // 断言"启动应用不改设置文件"；2026-12-26 CI 实测）。
+            let bridge_host_id_path =
+                settings_path.with_file_name(wireless_bridge_auth::HOST_ID_FILE_NAME);
             let settings = SettingsStore::new(settings_path);
             // 向导迁移判定：必须在任何设置写入之前执行（首次引入时的老用户直接标记
             // 完成，全新安装从欢迎开始；设计稿 §6.2）。失败不阻断启动，命令层会重试。
@@ -6233,15 +6237,18 @@ pub fn run() {
             // into the runtime before any mode switch/start.
             let bridge_host_id = match saved_settings.wireless_bridge_host_id {
                 Some(id) if id != 0 => id,
-                _ => {
-                    let id = generate_wireless_bridge_host_id();
-                    if let Err(error) = settings.save_wireless_bridge_host_id(id) {
+                _ => match wireless_bridge_auth::load_or_create_host_id(
+                    &bridge_host_id_path,
+                    generate_wireless_bridge_host_id,
+                ) {
+                    Ok(id) => id,
+                    Err(error) => {
                         sayall_windows::gatt_note(format!(
                             "wireless_bridge identity=host action=persist result=failed reason={error}"
                         ));
+                        generate_wireless_bridge_host_id()
                     }
-                    id
-                }
+                },
             };
             platform.set_wireless_bridge_host_id(bridge_host_id);
             // v1.1：在恢复设备模式前载入 PSK。文件缺失/损坏时保持 fail closed，

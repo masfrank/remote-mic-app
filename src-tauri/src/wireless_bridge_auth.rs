@@ -198,6 +198,36 @@ pub fn clear(path: &Path) -> Result<(), String> {
     }
 }
 
+/// 桥接宿主 ID 文件名；与 settings.json 同目录，**不写入 settings.json**。
+///
+/// 2026-12-26 CI 教训：启动时把生成的宿主 ID 写进 settings.json，会让
+/// `test-windows-install-lifecycle-matrix.ps1` 的"启动应用不改设置文件"断言失败
+/// （静默降级检查里 settings 哈希变化）。宿主 ID 与认证配置同属安装级持久化，
+/// 用独立文件承载。
+pub const HOST_ID_FILE_NAME: &str = "wireless-bridge-host-id.json";
+
+/// 读取宿主 ID；文件缺失或损坏时用 `generate` 生成并落盘。
+///
+/// 落盘失败返回 `Err`，调用方可用生成的 ID 继续运行（身份本次有效，下次再试）。
+pub fn load_or_create_host_id(path: &Path, generate: impl FnOnce() -> u64) -> Result<u64, String> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(id) = value.get("hostId").and_then(|value| value.as_u64()) {
+                if id != 0 {
+                    return Ok(id);
+                }
+            }
+        }
+    }
+    let id = generate().max(1);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+    }
+    let body = serde_json::json!({ "formatVersion": 1, "hostId": id }).to_string();
+    std::fs::write(path, body).map_err(|error| format!("写入桥接宿主 ID 失败：{error}"))?;
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +323,18 @@ mod tests {
         assert!(load(&short).is_err());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&short);
+    }
+
+    #[test]
+    fn host_id_is_stable_across_reads_and_regenerates_when_missing() {
+        let path = temp_path("host-id");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_or_create_host_id(&path, || 42).unwrap(), 42);
+        // 已落盘时必须复用，即使生成器给别的值。
+        assert_eq!(load_or_create_host_id(&path, || 99).unwrap(), 42);
+        // 损坏文件重新生成。
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(load_or_create_host_id(&path, || 77).unwrap(), 77);
+        let _ = std::fs::remove_file(&path);
     }
 }
