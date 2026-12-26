@@ -1299,11 +1299,11 @@ pub use windows_impl::{
     app_switcher_mask, arm_button, begin_key_observation, capture_diagnostics_summary, configure,
     decide, end_key_observation, enhanced_owned_mask, injected_echo_since, injected_event_count,
     is_gate_thread_alive, leaked_down_count, listener_active, observed_keys, observed_last_vk,
-    persistent_swallow_total, phrase_panel_mask, set_app_switcher_mask, set_bridge_connected, set_edge_sink,
-    set_enhanced_owned_mask, set_listener_active, set_persistent_mask, set_phrase_panel_mask,
-    set_remote_connected, set_shortcut_capture_active, set_shortcut_capture_sink,
-    set_voice_synth_active, swallowed_edge_count, voice_synth_active, KeyGate, HOLD_LEAKED,
-    HOLD_NONE, HOLD_SWALLOWED_ALL,
+    persistent_swallow_total, phrase_panel_mask, set_app_switcher_mask, set_bridge_connected,
+    set_edge_sink, set_enhanced_owned_mask, set_listener_active, set_persistent_mask,
+    set_phrase_panel_mask, set_remote_connected, set_shortcut_capture_active,
+    set_shortcut_capture_sink, set_voice_synth_active, swallowed_edge_count, voice_synth_active,
+    KeyGate, HOLD_LEAKED, HOLD_NONE, HOLD_SWALLOWED_ALL,
 };
 
 /// 宿主消息路径（key_host 读线程调用；仅 crate 内可见）。
